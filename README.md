@@ -51,6 +51,20 @@ both cases:
   stdout/stderr. Failures are shown in red, and a `✗N` badge on the tab counts the
   errors you haven't looked at yet. Error dialogs have a *Show Output* button. Tick
   *Background* to also see the refresh commands anygit runs on its own.
+- **File trees with icons.** File lists (Staged / Changes and a commit's changed files)
+  show as a folder tree, with single-child folders compacted like VSCode (`src/net/http`),
+  or as a flat list (`v` or `F4`). Folders collapse, and staging or discarding a folder
+  acts on everything under it. File-type icons come in several sets: `seti`, `material`
+  and `codicons` (these need a [Nerd Font](https://www.nerdfonts.com)), `dots` (any font)
+  or `none`. Press `I` to try them with a live preview.
+- **Keyboard first, htop style.** Each pane has a number (`1` Repositories, `2` Source
+  Control, `3` Git Graph, `4` Changes, `5` Output), shown in its title and in the bottom
+  bar. Press the number to jump there, or `Alt+1-5` while typing. `F1`–`F10` cover the
+  common actions, `m` / `F9` opens the context menu of the selection, and inside menus
+  `1`–`9` or an item's first letter picks it.
+- **Resizable graph columns.** Drag the `│` edges in the graph header. Double-click an
+  edge to reset it, and right-click the header to hide Date, Author or Commit. From the
+  keyboard: `Ctrl+n`, then `c` picks a column and `<` / `>` resize it.
 - **Panes like zellij.** Drag any border with the mouse, or press `Ctrl+n` for resize
   mode. `Alt+h/j/k/l` moves focus, `Alt+=`/`Alt+-` grows or shrinks the focused pane,
   and `Alt+f` makes it fullscreen.
@@ -85,12 +99,15 @@ repositories.
 
 | Where | Keys |
 |---|---|
-| Global | `Tab` cycle panes · `Alt+hjkl` focus · `Ctrl+n` resize mode · `Alt+= / Alt+-` grow/shrink · `Alt+f` / `z` fullscreen · `[` `]` switch repo · `f` fetch · `p` pull · `P` push · `S` sync · `R` refresh · `O` git output · `i` write message · `T` themes · `?` help · `q` quit |
-| Source Control | `Ctrl+Enter` / `Alt+Enter` / `Ctrl+s` commit · `Space` stage/unstage · `d` discard · `a` / `u` stage/unstage all · `c` primary button |
-| Git Graph | `Enter` details · `J`/`K` next/prev file · `m` actions menu · `o` checkout · `b` branch · `t` tag · `r` toggle remotes · `c` compact rows · `/` find · `n`/`N` |
+| Global | `1`–`5` / `Alt+1`–`5` jump to pane · `Tab` cycle panes · `Alt+hjkl` focus · `Ctrl+n` resize mode · `Alt+= / Alt+-` grow/shrink · `Alt+f` / `z` fullscreen · `[` `]` switch repo · `f` fetch · `p` pull · `P` push · `S` sync · `R` refresh · `O` git output · `i` write message · `v` tree/list · `T` color theme · `I` icon theme · `m` context menu · `?` help · `q` quit |
+| Function keys | `F1` help · `F2` commit message · `F3` find · `F4` tree/list · `F5` refresh · `F6` branches · `F7` pull · `F8` push · `F9` context menu · `F10` quit |
+| Menus | `j`/`k` move · `1`–`9` pick · first letter jumps · `Enter` run · `Esc` close |
+| Source Control | `Ctrl+Enter` / `Alt+Enter` / `Ctrl+s` commit · `Space` stage/unstage (file, folder, group) · `h`/`l` collapse/expand folder · `d` discard · `a` / `u` stage/unstage all · `c` primary button |
+| Git Graph | `Enter`/`l` details · `Esc`/`h` close · `J`/`K` next/prev file (`Enter` opens its diff) · `y` copy hash · `m` actions menu · `o` checkout · `b` branch · `t` tag · `r` toggle remotes · `c` compact rows · `/` find · `n`/`N` |
 | Diff | `j`/`k` scroll · `{` `}` previous/next hunk · `h`/`l` horizontal scroll |
 | Output | `O` show/hide · `j`/`k` scroll · `G` follow · `v` background commands · `x` clear · `c` back to Changes |
-| Mouse | click, right-click menus, double-click a branch label to check it out, drag borders, wheel |
+| Resize mode (`Ctrl+n`) | `hjkl` move borders · `+`/`-` grow/shrink · `c` pick graph column · `<` `>` narrow/widen it · `0` reset columns |
+| Mouse | click, right-click menus, double-click a branch label to check it out, drag pane borders and graph column edges, wheel |
 
 Interactive programs (`git rebase -i`, `$EDITOR`, a shell in the repository) run in the
 foreground: anygit suspends itself and comes back when they exit.
@@ -123,6 +140,11 @@ anygit theme-export gruvbox-dark > mine.toml       # start from an existing them
 anygit themes                                      # list
 ```
 
+Config keys in `~/.config/anygit/config.toml`: `theme`, `icons` (`seti`, `material`,
+`codicons`, `dots`, `none`), `file_view` (`tree` or `list`), `compact_graph`, and
+`graph_columns` (widths of graph, date, author and commit columns; 0 means auto for the
+graph and hidden for the others). `--icons NAME` / `--no-icons` override the icon set.
+
 *Customize Current Theme…* in the picker opens the current theme in `$EDITOR` and
 reloads it when you save and quit.
 
@@ -136,6 +158,8 @@ reloads it when you save and quit.
 | `src/ui.rs` | Rendering straight into the ratatui buffer. Every clickable thing registers a hit rectangle |
 | `src/theme.rs` | Theme engine and built-in themes |
 | `src/widgets.rs` | Text editor, context menu, dialog |
+| `src/tree.rs` | Flat path list → collapsible, compacted folder tree |
+| `src/icons.rs` | File type detection and the icon sets |
 
 anygit calls the `git` CLI instead of libgit2, so hooks, credential helpers, signing,
 `includeIf` and the rest of your git config behave exactly as in your shell.

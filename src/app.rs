@@ -29,7 +29,13 @@ pub enum Split {
     Side,
     ReposScm,
     GraphDiff,
+    /// Graph table column edge: 0 graph|description, 1 date, 2 author, 3 commit.
+    Col(usize),
 }
+
+/// Default widths of the resizable graph columns: graph (0 = fit lanes), date, author, commit.
+pub const DEFAULT_COLS: [u16; 4] = [0, 17, 16, 8];
+pub const COL_NAMES: [&str; 4] = ["Graph", "Date", "Author", "Commit"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -127,6 +133,7 @@ pub enum Hit {
     GraphRow(usize),
     GraphRef(usize, usize),
     DetailFile(usize),
+    DetailDir(String),
     DetailClose,
     DetailArea,
     LoadMore,
@@ -139,12 +146,17 @@ pub enum Hit {
     DialogBtn(bool),
     DialogArea,
     Help,
+    GraphHeader,
+    Section(u8),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScmRow {
     Header(Group),
-    File(Group, usize),
+    /// Folder in tree view: full path, compacted label, depth.
+    Dir(Group, String, String, u16),
+    /// File: index in the status group, depth.
+    File(Group, usize, u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,9 +214,13 @@ pub struct GraphView {
     pub max: usize,
     pub find: Option<TextEdit>,
     pub find_query: String,
+    /// Collapsed folders in the commit details file tree.
+    pub detail_collapsed: std::collections::HashSet<String>,
 }
 
 pub struct ScmView {
+    /// Collapsed folders in tree view, keyed "<group>/<path>".
+    pub dir_collapsed: std::collections::HashSet<String>,
     pub msg: TextEdit,
     pub sel: usize,
     pub scroll: usize,
@@ -257,7 +273,7 @@ impl Repo {
             layout: Layout::default(),
             layout_dirty_count: None,
             view: GraphView { show_remotes: true, max: PAGE, ..Default::default() },
-            scm: ScmView { msg: TextEdit::new(true), sel: 0, scroll: 0, collapsed: [false; 3] },
+            scm: ScmView { dir_collapsed: Default::default(), msg: TextEdit::new(true), sel: 0, scroll: 0, collapsed: [false; 3] },
             busy: vec![],
         }
     }
@@ -293,6 +309,8 @@ pub struct Areas {
     pub msg_box: Rect,
     pub diff_body: Rect,
     pub find_box: Rect,
+    /// Graph table columns as (x, width): graph, description, date, author, commit.
+    pub gcols: [(u16, u16); 5],
 }
 
 pub struct DiffView {
@@ -336,6 +354,12 @@ pub struct App {
     pub repos_scroll: usize,
     /// One row per commit (no connector rows between commits).
     pub graph_compact: bool,
+    /// Show file lists as a folder tree (else a flat list).
+    pub tree_view: bool,
+    /// User widths of the graph columns (see DEFAULT_COLS); 0 hides date/author/commit.
+    pub graph_cols: [u16; 4],
+    /// Column adjusted by the keyboard in resize mode (Graph pane).
+    pub col_target: usize,
     pub last_left: Pane,
     pub last_right: Pane,
     pub mode: Mode,
@@ -362,6 +386,8 @@ pub struct App {
     pub theme_orig: Option<String>,
     /// Re-read this theme after the foreground editor exits.
     pub reload_theme_after_fg: Option<String>,
+    /// Icon set to restore if the icon picker is cancelled.
+    pub icons_orig: Option<String>,
     pub dirty: bool,
     pub spinner: usize,
     pub root: PathBuf,
@@ -393,6 +419,18 @@ impl App {
             focus: Pane::Graph,
             repos_scroll: 0,
             graph_compact: crate::theme::config_get("compact_graph").and_then(|v| v.as_bool()).unwrap_or(false),
+            graph_cols: crate::theme::config_get("graph_columns")
+                .and_then(|v| {
+                    let a = v.as_array()?;
+                    let mut c = DEFAULT_COLS;
+                    for (i, x) in a.iter().take(4).enumerate() {
+                        c[i] = x.as_integer()?.clamp(0, 200) as u16;
+                    }
+                    Some(c)
+                })
+                .unwrap_or(DEFAULT_COLS),
+            col_target: 1,
+            tree_view: crate::theme::config_get("file_view").and_then(|v| v.as_str().map(|s| s != "list")).unwrap_or(true),
             last_left: Pane::Repos,
             last_right: Pane::Graph,
             mode: Mode::Normal,
@@ -417,6 +455,7 @@ impl App {
             should_quit: false,
             theme_orig: None,
             reload_theme_after_fg: None,
+            icons_orig: None,
             dirty: true,
             spinner: 0,
             root: root.clone(),
@@ -813,15 +852,23 @@ impl App {
             }
             rows.push(ScmRow::Header(g));
             if !r.scm.collapsed[gi] {
-                rows.extend((0..files.len()).map(|k| ScmRow::File(g, k)));
+                let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+                let prefix = format!("{g:?}/");
+                let collapsed: std::collections::HashSet<String> = r.scm.dir_collapsed.iter().filter_map(|k| k.strip_prefix(&prefix).map(|s| s.to_string())).collect();
+                for fr in crate::tree::build(&paths, self.tree_view, &collapsed) {
+                    rows.push(match fr {
+                        crate::tree::FRow::Dir { path, label, depth } => ScmRow::Dir(g, path, label, depth),
+                        crate::tree::FRow::File { idx, depth } => ScmRow::File(g, idx, depth),
+                    });
+                }
             }
         }
         rows
     }
 
-    pub fn scm_entry(&self, row: ScmRow) -> Option<(Group, FileEntry)> {
-        match row {
-            ScmRow::File(g, k) => self.repo()?.status.as_ref()?.group(g).get(k).cloned().map(|e| (g, e)),
+    pub fn scm_entry(&self, row: &ScmRow) -> Option<(Group, FileEntry)> {
+        match *row {
+            ScmRow::File(g, k, _) => self.repo()?.status.as_ref()?.group(g).get(k).cloned().map(|e| (g, e)),
             _ => None,
         }
     }
@@ -839,7 +886,7 @@ impl App {
             None => 3,
             Some(d) => {
                 let left = 7 + d.body.lines().count();
-                let right = d.files.len() + 1;
+                let right = self.detail_rows().len().max(d.files.len().min(1)) + 1;
                 left.max(right).clamp(6, 20) + 2
             }
         }
@@ -970,24 +1017,41 @@ impl App {
         self.open_diff(i, target, title);
     }
 
+    /// Rows of the changed-files list in the expanded commit (tree or list).
+    pub fn detail_rows(&self) -> Vec<crate::tree::FRow> {
+        let Some(r) = self.repo() else { return vec![] };
+        let Some(d) = &r.view.details else { return vec![] };
+        let paths: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+        crate::tree::build(&paths, self.tree_view, &r.view.detail_collapsed)
+    }
+
+    pub fn toggle_detail_dir(&mut self, path: &str) {
+        if let Some(r) = self.repo_mut() {
+            if !r.view.detail_collapsed.remove(path) {
+                r.view.detail_collapsed.insert(path.to_string());
+            }
+        }
+    }
+
     fn move_detail_sel(&mut self, d: i32) {
-        let Some(r) = self.repo() else { return };
-        let Some(det) = &r.view.details else { return };
-        if det.files.is_empty() {
+        use crate::tree::FRow;
+        let rows = self.detail_rows();
+        let files: Vec<(usize, usize)> = rows.iter().enumerate().filter_map(|(ri, r)| if let FRow::File { idx, .. } = r { Some((ri, *idx)) } else { None }).collect();
+        if files.is_empty() {
             return;
         }
-        let n = det.files.len() as i32;
-        let cur = r.view.detail_sel.map(|s| s as i32).unwrap_or(-1);
-        let next = (cur + d).clamp(0, n - 1) as usize;
+        let cur = self.repo().and_then(|r| r.view.detail_sel).and_then(|s| files.iter().position(|(_, i)| *i == s)).map(|p| p as i32).unwrap_or(-1);
+        let p = (cur + d).clamp(0, files.len() as i32 - 1) as usize;
+        let (row, next) = files[p];
         self.open_detail_file(next);
         // keep the file visible in the details pane
         let dh = self.detail_height().saturating_sub(3);
         if let Some(r) = self.repo_mut() {
-            if next >= r.view.detail_scroll + dh {
-                r.view.detail_scroll = next + 1 - dh;
+            if row >= r.view.detail_scroll + dh {
+                r.view.detail_scroll = row + 1 - dh;
             }
-            if next < r.view.detail_scroll {
-                r.view.detail_scroll = next;
+            if row < r.view.detail_scroll {
+                r.view.detail_scroll = row;
             }
         }
     }
@@ -1066,8 +1130,13 @@ impl App {
     pub fn scm_button(&mut self, row: ScmRow, btn: ScmBtn) {
         let Some(st) = self.repo().and_then(|r| r.status.clone()) else { return };
         match row {
-            ScmRow::Header(g) => {
-                let files = st.group(g).clone();
+            ScmRow::Header(_) | ScmRow::Dir(..) => {
+                let (g, prefix) = match &row {
+                    ScmRow::Dir(g, p, _, _) => (*g, Some(format!("{p}/"))),
+                    ScmRow::Header(g) => (*g, None),
+                    _ => unreachable!(),
+                };
+                let files: Vec<FileEntry> = st.group(g).iter().filter(|f| prefix.as_ref().is_none_or(|p| f.path.starts_with(p.as_str()))).cloned().collect();
                 let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
                 match btn {
                     ScmBtn::Stage => self.stage(paths),
@@ -1075,7 +1144,7 @@ impl App {
                     ScmBtn::Discard => self.discard(files),
                 }
             }
-            ScmRow::File(g, k) => {
+            ScmRow::File(g, k, _) => {
                 let Some(f) = st.group(g).get(k).cloned() else { return };
                 match btn {
                     ScmBtn::Stage => self.stage(vec![f.path]),
@@ -1086,7 +1155,7 @@ impl App {
         }
     }
 
-    pub fn open_scm_diff(&mut self, row: ScmRow) {
+    pub fn open_scm_diff(&mut self, row: &ScmRow) {
         let Some((g, f)) = self.scm_entry(row) else { return };
         self.bottom = Bottom::Changes;
         let staged = g == Group::Staged;
@@ -1105,7 +1174,7 @@ impl App {
         }
         self.ensure_scm_visible();
         if matches!(rows[sel], ScmRow::File(..)) {
-            self.open_scm_diff(rows[sel]);
+            self.open_scm_diff(&rows[sel]);
         }
     }
 
@@ -1336,47 +1405,60 @@ impl App {
     }
 
     pub fn scm_menu(&mut self, row: ScmRow, x: u16, y: u16) {
-        match row {
-            ScmRow::Header(g) => {
+        let view_label = if self.tree_view { "View as List" } else { "View as Tree" };
+        match row.clone() {
+            ScmRow::Header(g) | ScmRow::Dir(g, ..) => {
+                let what = if matches!(row, ScmRow::Dir(..)) { "in Folder" } else { "All Changes" };
                 let mut items = vec![];
+                let (r1, r2, r3) = (row.clone(), row.clone(), row.clone());
                 match g {
-                    Group::Staged => items.push(item("Unstage All Changes", move |app| app.scm_button(row, ScmBtn::Unstage))),
+                    Group::Staged => items.push(item(format!("Unstage {what}"), move |app| app.scm_button(r1, ScmBtn::Unstage))),
                     _ => {
-                        items.push(item("Stage All Changes", move |app| app.scm_button(row, ScmBtn::Stage)));
+                        items.push(item(format!("Stage {what}"), move |app| app.scm_button(r2, ScmBtn::Stage)));
                         if g == Group::Changes {
-                            items.push(item("Discard All Changes", move |app| app.scm_button(row, ScmBtn::Discard)));
+                            items.push(item(format!("Discard {what}"), move |app| app.scm_button(r3, ScmBtn::Discard)));
                         }
                     }
                 }
+                if let ScmRow::Dir(_, p, _, _) = &row {
+                    let p = p.clone();
+                    items.push(MenuItem::sep());
+                    items.push(item("Copy Path", move |app| app.copy(p)));
+                }
+                items.push(MenuItem::sep());
+                items.push(item(view_label, |app| app.toggle_tree_view()));
                 self.menu = Some(Menu::new(x, y, items));
             }
-            ScmRow::File(g, _) => {
-                let Some((_, f)) = self.scm_entry(row) else { return };
+            ScmRow::File(g, _, _) => {
+                let Some((_, f)) = self.scm_entry(&row) else { return };
+                let (r0, r1, r2, r3, r4, r5) = (row.clone(), row.clone(), row.clone(), row.clone(), row.clone(), row.clone());
                 let path = f.path.clone();
                 let abs = self.repo().map(|r| r.path.join(&f.path)).unwrap_or_default();
                 let (dir, id) = self.repo().map(|r| (r.path.clone(), r.id)).unwrap_or_default();
                 let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
                 let mut items = vec![
-                    item("Open Changes", move |app| app.open_scm_diff(row)),
+                    item("Open Changes", move |app| app.open_scm_diff(&r0)),
                     item("Open File", move |app| {
                         app.foreground = Some(Foreground { dir, program: editor, args: vec![abs.to_string_lossy().into_owned()], pause: false, repo: id })
                     }),
                     MenuItem::sep(),
                 ];
                 match g {
-                    Group::Staged => items.push(item("Unstage Changes", move |app| app.scm_button(row, ScmBtn::Unstage))),
-                    Group::Merge => items.push(item("Stage Changes (Mark Resolved)", move |app| app.scm_button(row, ScmBtn::Stage))),
+                    Group::Staged => items.push(item("Unstage Changes", move |app| app.scm_button(r1, ScmBtn::Unstage))),
+                    Group::Merge => items.push(item("Stage Changes (Mark Resolved)", move |app| app.scm_button(r2, ScmBtn::Stage))),
                     Group::Changes => {
-                        items.push(item("Stage Changes", move |app| app.scm_button(row, ScmBtn::Stage)));
-                        items.push(item("Discard Changes", move |app| app.scm_button(row, ScmBtn::Discard)));
+                        items.push(item("Stage Changes", move |app| app.scm_button(r3, ScmBtn::Stage)));
+                        items.push(item("Discard Changes", move |app| app.scm_button(r4, ScmBtn::Discard)));
                     }
                 }
+                let _ = r5;
                 if f.code == 'U' {
                     let p = path.clone();
                     items.push(item("Add to .gitignore", move |app| app.add_to_gitignore(&p)));
                 }
                 items.push(MenuItem::sep());
                 items.push(item("Copy Path", move |app| app.copy(path)));
+                items.push(item(view_label, |app| app.toggle_tree_view()));
                 self.menu = Some(Menu::new(x, y, items));
             }
         }
@@ -1945,9 +2027,15 @@ impl App {
         if self.mode == Mode::Resize {
             return self.resize_key(k);
         }
+        if let KeyCode::F(n) = k.code {
+            if self.fkey(n) {
+                return;
+            }
+        }
         // zellij-style global bindings (work even while typing)
         if alt {
             match k.code {
+                KeyCode::Char(c @ '1'..='5') => return self.goto_section(c as u8 - b'0'),
                 KeyCode::Char('h') | KeyCode::Left => return self.focus_dir('h'),
                 KeyCode::Char('l') | KeyCode::Right => return self.focus_dir('l'),
                 KeyCode::Char('j') | KeyCode::Down => return self.focus_dir('j'),
@@ -1986,6 +2074,10 @@ impl App {
         match k.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.help = true,
+            KeyCode::Char(c @ '1'..='5') => self.goto_section(c as u8 - b'0'),
+            KeyCode::Char('m') | KeyCode::Char('.') | KeyCode::Menu if self.focus != Pane::Diff => self.context_menu(),
+            KeyCode::Char('v') if self.focus != Pane::Diff => self.toggle_tree_view(),
+            KeyCode::Char('I') => self.icon_menu(self.areas.main.x + 2, self.areas.main.y + 1),
             KeyCode::Tab => self.cycle_focus(1),
             KeyCode::BackTab => self.cycle_focus(-1),
             KeyCode::Char('[') => {
@@ -2115,7 +2207,7 @@ impl App {
     fn scm_key(&mut self, k: KeyEvent) {
         let rows = self.scm_rows();
         let sel = self.repo().map(|r| r.scm.sel).unwrap_or(0);
-        let cur = rows.get(sel).copied();
+        let cur = rows.get(sel).cloned();
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Char('j') | KeyCode::Down => self.scm_select(sel + 1),
@@ -2135,16 +2227,21 @@ impl App {
             KeyCode::Char('u') => self.scm_group_action(Group::Staged, ScmBtn::Unstage),
             KeyCode::Enter => match cur {
                 Some(ScmRow::Header(g)) => self.toggle_group(g),
-                Some(row) => self.open_scm_diff(row),
+                Some(ScmRow::Dir(g, p, _, _)) => self.toggle_dir(g, &p),
+                Some(row) => self.open_scm_diff(&row),
                 None => self.editing = Editing::Message,
             },
             KeyCode::Char(' ') | KeyCode::Char('s') => match cur {
-                Some(ScmRow::Header(Group::Staged)) | Some(ScmRow::File(Group::Staged, _)) => self.scm_button(cur.unwrap(), ScmBtn::Unstage),
-                Some(row) => self.scm_button(row, ScmBtn::Stage),
+                Some(row) => {
+                    let g = match &row {
+                        ScmRow::Header(g) | ScmRow::Dir(g, ..) | ScmRow::File(g, ..) => *g,
+                    };
+                    self.scm_button(row, if g == Group::Staged { ScmBtn::Unstage } else { ScmBtn::Stage });
+                }
                 None => {}
             },
             KeyCode::Char('d') | KeyCode::Delete => {
-                if let Some(row @ (ScmRow::File(Group::Changes, _) | ScmRow::Header(Group::Changes))) = cur {
+                if let Some(row @ (ScmRow::File(Group::Changes, ..) | ScmRow::Header(Group::Changes) | ScmRow::Dir(Group::Changes, ..))) = cur {
                     self.scm_button(row, ScmBtn::Discard);
                 }
             }
@@ -2154,18 +2251,81 @@ impl App {
                     self.scm_menu(row, self.areas.scm_list.x + 4, y + 1);
                 }
             }
-            KeyCode::Char('h') | KeyCode::Left => {
-                if let Some(ScmRow::Header(g)) = cur {
-                    self.set_group_collapsed(g, true);
+            KeyCode::Char('h') | KeyCode::Left => match cur {
+                Some(ScmRow::Header(g)) => self.set_group_collapsed(g, true),
+                Some(ScmRow::Dir(g, p, _, _)) => self.set_dir_collapsed(g, &p, true),
+                // On a file: jump to its parent folder / group header (like VSCode).
+                Some(ScmRow::File(_, _, depth)) => {
+                    if let Some(parent) = rows[..sel].iter().rposition(|r| match r {
+                        ScmRow::Dir(_, _, _, d) => *d < depth,
+                        ScmRow::Header(_) => true,
+                        _ => false,
+                    }) {
+                        self.scm_select(parent);
+                    }
                 }
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                if let Some(ScmRow::Header(g)) = cur {
-                    self.set_group_collapsed(g, false);
-                }
-            }
+                None => {}
+            },
+            KeyCode::Char('l') | KeyCode::Right => match cur {
+                Some(ScmRow::Header(g)) => self.set_group_collapsed(g, false),
+                Some(ScmRow::Dir(g, p, _, _)) => self.set_dir_collapsed(g, &p, false),
+                _ => {}
+            },
             _ => {}
         }
+    }
+
+    pub fn toggle_tree_view(&mut self) {
+        self.tree_view = !self.tree_view;
+        crate::theme::config_set("file_view", toml::Value::String(if self.tree_view { "tree" } else { "list" }.into()));
+        self.clamp_scm();
+        self.toast(if self.tree_view { "Files shown as a tree" } else { "Files shown as a list" }, false);
+    }
+
+    /// File icon set picker, with live preview like the color theme picker.
+    pub fn icon_menu(&mut self, x: u16, y: u16) {
+        let cur = crate::icons::style();
+        self.icons_orig = Some(cur.to_string());
+        let items: Vec<MenuItem> = crate::icons::STYLES
+            .iter()
+            .zip(crate::icons::STYLE_DESC)
+            .map(|(name, desc)| {
+                let n = name.to_string();
+                MenuItem {
+                    hint: format!("{}  {desc}", crate::icons::sample(name)),
+                    checked: Some(*name == cur),
+                    ..item(*name, move |app| {
+                        crate::icons::set_style(&n);
+                        crate::theme::config_set("icons", toml::Value::String(n.clone()));
+                        app.icons_orig = None;
+                        app.toast(format!("File icons: {n}"), false);
+                    })
+                }
+            })
+            .collect();
+        let sel = items.iter().position(|i| i.checked == Some(true)).unwrap_or(0);
+        let mut m = Menu::new(x, y, items).titled("File Icon Theme");
+        m.sel = sel;
+        m.theme_preview = true;
+        self.menu = Some(m);
+    }
+
+    pub fn toggle_dir(&mut self, g: Group, path: &str) {
+        let key = format!("{g:?}/{path}");
+        let c = self.repo().map(|r| r.scm.dir_collapsed.contains(&key)).unwrap_or(false);
+        self.set_dir_collapsed(g, path, !c);
+    }
+
+    fn set_dir_collapsed(&mut self, g: Group, path: &str, c: bool) {
+        let key = format!("{g:?}/{path}");
+        if let Some(r) = self.repo_mut() {
+            if c {
+                r.scm.dir_collapsed.insert(key);
+            } else {
+                r.scm.dir_collapsed.remove(&key);
+            }
+        }
+        self.clamp_scm();
     }
 
     fn group_index(g: Group) -> usize {
@@ -2206,22 +2366,39 @@ impl App {
             KeyCode::PageUp => self.graph_select(sel.saturating_sub(page)),
             KeyCode::Char('g') | KeyCode::Home => self.graph_select(0),
             KeyCode::Char('G') | KeyCode::End => self.graph_select(n.saturating_sub(1)),
-            KeyCode::Enter | KeyCode::Char(' ') => self.toggle_expand(sel),
-            KeyCode::Esc => {
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                // On an expanded commit with a file selected, Enter opens that file's diff.
+                let open_file = self.repo().filter(|r| r.view.expanded.is_some() && r.nodes.get(sel).map(|n| &n.id) == r.view.expanded.as_ref()).and_then(|r| r.view.detail_sel);
+                match (k.code, open_file) {
+                    (KeyCode::Enter, Some(f)) => {
+                        self.open_detail_file(f);
+                        self.set_focus(Pane::Diff);
+                    }
+                    _ => self.toggle_expand(sel),
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                if self.repo().is_some_and(|r| r.view.expanded.is_some() && r.nodes.get(sel).map(|n| &n.id) == r.view.expanded.as_ref()) {
+                    self.move_detail_sel(1);
+                } else {
+                    self.toggle_expand(sel);
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
                 if let Some(r) = self.repo_mut() {
                     r.view.expanded = None;
                     r.view.details = None;
+                    r.view.detail_sel = None;
+                }
+                self.ensure_graph_visible();
+            }
+            KeyCode::Char('y') => {
+                if let Some(id) = self.repo().and_then(|r| r.nodes.get(sel)).filter(|n| n.kind == NodeKind::Commit).map(|n| n.id.clone()) {
+                    self.copy(id);
                 }
             }
             KeyCode::Char('J') => self.move_detail_sel(1),
             KeyCode::Char('K') => self.move_detail_sel(-1),
-            KeyCode::Char('m') | KeyCode::Char('.') | KeyCode::Menu => {
-                let rows = self.drows();
-                let scroll = self.repo().map(|r| r.view.scroll).unwrap_or(0);
-                let pos = rows.iter().position(|d| *d == DRow::Node(sel)).unwrap_or(0);
-                let y = self.areas.graph_list.y + pos.saturating_sub(scroll) as u16;
-                self.graph_menu(sel, self.areas.graph_list.x + 10, y + 1);
-            }
             KeyCode::Char('b') => {
                 if let Some(id) = self.repo().and_then(|r| r.nodes.get(sel)).filter(|n| n.kind == NodeKind::Commit).map(|n| n.id.clone()) {
                     self.dlg_create_branch(id);
@@ -2313,6 +2490,29 @@ impl App {
                 let s = m.sel;
                 self.run_menu_item(s);
             }
+            KeyCode::Home | KeyCode::Char('g') => {
+                m.select_edge(false);
+                self.preview_theme();
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                m.select_edge(true);
+                self.preview_theme();
+            }
+            // 1-9 run the n-th entry (numbers are shown in the menu).
+            KeyCode::Char(c @ '1'..='9') => {
+                if let Some(i) = m.numbered().get((c as u8 - b'1') as usize).copied() {
+                    self.run_menu_item(i);
+                }
+            }
+            // Other letters jump to the next entry starting with that letter.
+            KeyCode::Char(c) if c.is_alphabetic() => {
+                let n = m.items.len();
+                let lc = c.to_lowercase().next().unwrap_or(c);
+                if let Some(i) = (1..=n).map(|d| (m.sel + d) % n).find(|&i| m.items[i].enabled && !m.items[i].is_sep() && m.items[i].label.to_lowercase().starts_with(lc)) {
+                    m.sel = i;
+                    self.preview_theme();
+                }
+            }
             _ => {}
         }
     }
@@ -2401,6 +2601,18 @@ impl App {
             KeyCode::Char('+') | KeyCode::Char('=') => self.grow(step),
             KeyCode::Char('-') => self.grow(-step),
             KeyCode::Tab => self.cycle_focus(1),
+            // Graph table columns: c picks the column, < > narrow / widen it.
+            KeyCode::Char('c') => {
+                self.focus = Pane::Graph;
+                self.col_target = (self.col_target + 1) % 4;
+                self.toast(format!("Resizing the {} column with < >", COL_NAMES[self.col_target]), false);
+            }
+            KeyCode::Char('<') | KeyCode::Char(',') => self.resize_column(self.col_target, -1),
+            KeyCode::Char('>') | KeyCode::Char('.') => self.resize_column(self.col_target, 1),
+            KeyCode::Char('0') => {
+                self.graph_cols = DEFAULT_COLS;
+                self.save_columns();
+            }
             _ => {}
         }
     }
@@ -2463,6 +2675,137 @@ impl App {
         self.set_focus(p);
     }
 
+    /// Set a graph column edge to screen column `x` while dragging.
+    fn drag_column(&mut self, k: usize, x: u16) {
+        let c = self.areas.gcols;
+        let desc_room = c[1].1.saturating_sub(20);
+        if k == 0 {
+            let w = x.saturating_sub(c[0].0).max(4);
+            self.graph_cols[0] = w.min(c[0].1 + desc_room);
+        } else {
+            let (cx, cw) = c[k + 1];
+            if cw == 0 {
+                return;
+            }
+            let right = cx + cw;
+            let w = right.saturating_sub(x + 1).max(4);
+            self.graph_cols[k] = w.min(cw + desc_room);
+        }
+    }
+
+    fn save_columns(&mut self) {
+        let v = self.graph_cols.iter().map(|w| toml::Value::Integer(*w as i64)).collect();
+        crate::theme::config_set("graph_columns", toml::Value::Array(v));
+    }
+
+    /// Grow/shrink a graph column from the keyboard.
+    fn resize_column(&mut self, k: usize, d: i32) {
+        let cur = if k == 0 && self.graph_cols[0] == 0 { self.areas.gcols[0].1 } else { self.graph_cols[k] };
+        let min = if k == 0 { 4 } else { 0 };
+        self.graph_cols[k] = (cur as i32 + d).clamp(min, 120) as u16;
+        self.save_columns();
+        let w = self.graph_cols[k];
+        self.toast(format!("{} column: {}", COL_NAMES[k], if w == 0 { "hidden".to_string() } else { format!("{w} cols") }), false);
+    }
+
+    pub fn header_menu(&mut self, x: u16, y: u16) {
+        let mut items = vec![];
+        for k in 1..4 {
+            let on = self.graph_cols[k] > 0;
+            let mut it = item(COL_NAMES[k], move |app: &mut App| {
+                app.graph_cols[k] = if on { 0 } else { DEFAULT_COLS[k] };
+                app.save_columns();
+            });
+            it.checked = Some(on);
+            items.push(it);
+        }
+        items.push(MenuItem::sep());
+        items.push(item("Fit Graph Column to Lanes", |app: &mut App| {
+            app.graph_cols[0] = 0;
+            app.save_columns();
+        }));
+        items.push(item("Reset Column Widths", |app: &mut App| {
+            app.graph_cols = DEFAULT_COLS;
+            app.save_columns();
+        }));
+        let mut m = Menu::new(x, y, items);
+        m.title = Some("Columns".into());
+        self.menu = Some(m);
+    }
+
+    /// htop-style section jump: 1 Repositories, 2 Source Control, 3 Graph, 4 Changes, 5 Output.
+    pub fn goto_section(&mut self, n: u8) {
+        self.editing = Editing::None;
+        match n {
+            1 => self.set_focus(Pane::Repos),
+            2 => self.set_focus(Pane::Scm),
+            3 => self.set_focus(Pane::Graph),
+            4 => {
+                self.bottom = Bottom::Changes;
+                self.set_focus(Pane::Diff);
+            }
+            5 => self.show_output(),
+            _ => return,
+        }
+        if self.maximized.is_some() {
+            self.maximized = Some(self.focus);
+        }
+    }
+
+    /// Open the context menu of whatever is selected in the focused pane.
+    fn context_menu(&mut self) {
+        match self.focus {
+            Pane::Repos => {
+                let y = self.areas.repos.y + 1 + self.active.saturating_sub(self.repos_scroll) as u16;
+                self.repo_menu(self.active, self.areas.repos.x + 4, y + 1);
+            }
+            Pane::Scm => {
+                let sel = self.repo().map(|r| r.scm.sel).unwrap_or(0);
+                if let Some(row) = self.scm_rows().get(sel).cloned() {
+                    let y = self.areas.scm_list.y + (sel.saturating_sub(self.repo().map(|r| r.scm.scroll).unwrap_or(0))) as u16;
+                    self.scm_menu(row, self.areas.scm_list.x + 4, y + 1);
+                }
+            }
+            Pane::Graph => {
+                let Some(sel) = self.repo().map(|r| r.view.sel) else { return };
+                let rows = self.drows();
+                let scroll = self.repo().map(|r| r.view.scroll).unwrap_or(0);
+                let pos = rows.iter().position(|d| *d == DRow::Node(sel)).unwrap_or(0);
+                let y = self.areas.graph_list.y + pos.saturating_sub(scroll) as u16;
+                self.graph_menu(sel, self.areas.graph_list.x + 10, y + 1);
+            }
+            Pane::Diff => {}
+        }
+    }
+
+    /// Function keys, htop style. Work everywhere except inside dialogs/menus.
+    fn fkey(&mut self, n: u8) -> bool {
+        match n {
+            1 => self.help = !self.help,
+            2 => {
+                self.set_focus(Pane::Scm);
+                self.editing = Editing::Message;
+            }
+            3 => self.open_find(),
+            4 => self.toggle_tree_view(),
+            5 => self.refresh_all(),
+            6 => {
+                let (x, y) = (self.areas.graph.x + 2, self.areas.graph.y + 2);
+                self.focus = Pane::Graph;
+                self.branches_menu(x, y);
+            }
+            7 => self.pull(self.active),
+            8 => self.push(self.active),
+            9 => {
+                self.editing = Editing::None;
+                self.context_menu();
+            }
+            10 => self.should_quit = true,
+            _ => return false,
+        }
+        true
+    }
+
     fn cycle_focus(&mut self, d: i32) {
         let order = [Pane::Repos, Pane::Scm, Pane::Graph, Pane::Diff];
         let i = order.iter().position(|p| *p == self.focus).unwrap_or(0) as i32;
@@ -2516,10 +2859,15 @@ impl App {
                         Split::Side => self.side = ((x.saturating_sub(a.x) + 1) as f32 / a.width.max(1) as f32).clamp(0.1, 0.8),
                         Split::ReposScm => self.repos_h = ((y.saturating_sub(a.y) + 1) as f32 / a.height.max(1) as f32).clamp(0.08, 0.85),
                         Split::GraphDiff => self.diff_h = (1.0 - (y.saturating_sub(a.y) + 1) as f32 / a.height.max(1) as f32).clamp(0.08, 0.9),
+                        Split::Col(k) => self.drag_column(k, x),
                     }
                 }
             }
-            MouseEventKind::Up(_) => self.drag = None,
+            MouseEventKind::Up(_) => {
+                if let Some(Split::Col(_)) = self.drag.take() {
+                    self.save_columns();
+                }
+            }
             MouseEventKind::ScrollDown => self.scroll_at(x, y, 3),
             MouseEventKind::ScrollUp => self.scroll_at(x, y, -3),
             _ => self.dirty = false,
@@ -2536,13 +2884,14 @@ impl App {
         let sl = self.areas.scm_list.height as usize;
         let dl = self.areas.diff_body.height as usize;
         let rows_n = self.drows().len();
+        let rows_detail = self.detail_rows().len();
         let scm_n = self.scm_rows().len();
         let add = |v: usize, max: usize| ((v as i64 + d as i64).max(0) as usize).min(max);
         match self.pane_of(x, y) {
             Some(Pane::Graph) => {
                 if matches!(hit, Some(Hit::DetailFile(_)) | Some(Hit::DetailArea)) {
                     if let Some(r) = self.repo_mut() {
-                        let n = r.view.details.as_ref().map(|d| d.files.len()).unwrap_or(0);
+                        let n = rows_detail;
                         let vis = detail_h.saturating_sub(3);
                         if n > vis {
                             r.view.detail_scroll = add(r.view.detail_scroll, n - vis);
@@ -2614,7 +2963,12 @@ impl App {
         }
         let Some(hit) = hit else { return };
         match hit {
+            Hit::Splitter(Split::Col(k)) if dbl => {
+                self.graph_cols[k] = DEFAULT_COLS[k];
+                self.save_columns();
+            }
             Hit::Splitter(s) => self.drag = Some(s),
+            Hit::Section(n) => self.goto_section(n),
             Hit::RepoRow(i) => self.set_active(i),
             Hit::AddRepo => self.add_repo_dialog(),
             Hit::MsgBox => {
@@ -2638,12 +2992,19 @@ impl App {
                         }
                         self.toggle_group(g);
                     }
+                    Some(ScmRow::Dir(g, p, _, _)) => {
+                        let (g, p) = (*g, p.clone());
+                        if let Some(r) = self.repo_mut() {
+                            r.scm.sel = i;
+                        }
+                        self.toggle_dir(g, &p);
+                    }
                     Some(_) => self.scm_select(i),
                     None => {}
                 }
             }
             Hit::ScmRowBtn(i, b) => {
-                if let Some(row) = self.scm_rows().get(i).copied() {
+                if let Some(row) = self.scm_rows().get(i).cloned() {
                     if let Some(r) = self.repo_mut() {
                         r.scm.sel = i;
                     }
@@ -2691,6 +3052,7 @@ impl App {
                 self.graph_select_no_follow(i);
             }
             Hit::DetailFile(k) => self.open_detail_file(k),
+            Hit::DetailDir(p) => self.toggle_detail_dir(&p),
             Hit::DetailClose => {
                 if let Some(r) = self.repo_mut() {
                     r.view.expanded = None;
@@ -2727,12 +3089,13 @@ impl App {
         let mx = x;
         let my = y + 1;
         match self.hit_at(x, y) {
+            Some(Hit::GraphHeader) | Some(Hit::Splitter(Split::Col(_))) => self.header_menu(mx, my),
             Some(Hit::RepoRow(i)) => {
                 self.set_active(i);
                 self.repo_menu(i, mx, my);
             }
             Some(Hit::ScmRow(i)) | Some(Hit::ScmRowBtn(i, _)) => {
-                if let Some(row) = self.scm_rows().get(i).copied() {
+                if let Some(row) = self.scm_rows().get(i).cloned() {
                     if let Some(r) = self.repo_mut() {
                         r.scm.sel = i;
                     }
@@ -2789,6 +3152,10 @@ impl App {
         let sel = items.iter().position(|i| i.checked == Some(true)).unwrap_or(0);
         items.push(MenuItem::sep());
         items.push(item("Customize Current Theme…", |app| app.customize_theme()));
+        items.push(item("File Icon Theme…", |app| {
+            app.theme_orig = None;
+            app.icon_menu(app.areas.main.x + 2, app.areas.main.y + 1)
+        }));
         items.push(item("Open Themes Folder in Terminal", |app| {
             let dir = crate::theme::themes_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -2811,7 +3178,11 @@ impl App {
         }
         if let Some(it) = m.items.get(m.sel) {
             if it.checked.is_some() {
-                crate::theme::set(&it.label.clone());
+                if self.icons_orig.is_some() {
+                    crate::icons::set_style(&it.label);
+                } else {
+                    crate::theme::set(&it.label.clone());
+                }
             }
         }
     }
@@ -2821,6 +3192,9 @@ impl App {
             if m.theme_preview {
                 if let Some(orig) = self.theme_orig.take() {
                     crate::theme::set(&orig);
+                }
+                if let Some(orig) = self.icons_orig.take() {
+                    crate::icons::set_style(&orig);
                 }
             }
         }

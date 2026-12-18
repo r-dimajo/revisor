@@ -1,9 +1,10 @@
 //! Rendering. Everything is painted straight into the buffer so that every
 //! clickable thing can register a precise hit rectangle for the mouse.
 
-use crate::app::{App, Areas, Bottom, DRow, DiffKind, Editing, Hit, Mode, OutBtn, OutKind, Pane, ScmBtn, ScmRow, Split, StateBtn, Tool, UNCOMMITTED};
+use crate::app::{App, Areas, Bottom, COL_NAMES, DRow, DiffKind, Editing, Hit, Mode, OutBtn, OutKind, Pane, ScmBtn, ScmRow, Split, StateBtn, Tool, UNCOMMITTED};
 use crate::git::{Group, NodeKind, RefKind, RepoState};
 use crate::graph;
+use crate::icons;
 use crate::theme::{self, Theme, bold, fg};
 use crate::widgets::{Dialog, Field};
 use ratatui::Frame;
@@ -96,6 +97,18 @@ fn frame_box(buf: &mut Buffer, r: Rect, title: &str, right: &str, focused: bool,
         }
     }
     Rect { x: r.x + 1, y: r.y + 1, width: r.width - 2, height: r.height - 2 }
+}
+
+/// A pane frame whose title starts with an htop-style section number badge.
+fn pane_box(app: &mut App, buf: &mut Buffer, r: Rect, n: u8, title: &str, right: &str, focused: bool, th: &Theme) -> Rect {
+    let inner = frame_box(buf, r, &format!("{n} {title}"), right, focused, th);
+    if r.width > 8 {
+        let badge = Rect { x: r.x + 2, y: r.y, width: 3, height: 1 };
+        let st = if focused { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim).add_modifier(Modifier::BOLD) };
+        put(buf, badge.x, badge.y, 3, &format!(" {n} "), st);
+        app.hits.push((badge, Hit::Section(n)));
+    }
+    inner
 }
 
 /// A clickable text button. Returns its width.
@@ -236,6 +249,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 Split::Side => Rect { x: a.repos.right() - 1, y: m.y, width: 1, height: m.height },
                 Split::ReposScm => Rect { x: a.repos.x, y: a.repos.bottom() - 1, width: a.repos.width, height: 1 },
                 Split::GraphDiff => Rect { x: a.graph.x, y: a.graph.bottom() - 1, width: a.graph.width, height: 1 },
+                Split::Col(_) => Rect::default(),
             };
             buf.set_style(r, fg(th.accent));
         }
@@ -263,7 +277,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 fn draw_repos(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let focused = app.focus == Pane::Repos;
-    let inner = frame_box(buf, r, "REPOSITORIES", &format!("{}", app.repos.len()), focused, th);
+    let inner = pane_box(app, buf, r, 1, "REPOSITORIES", &format!("{}", app.repos.len()), focused, th);
     if inner.height == 0 {
         return;
     }
@@ -349,7 +363,7 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
         Some(rp) => format!("SOURCE CONTROL · {}", rp.name),
         None => "SOURCE CONTROL".into(),
     };
-    let inner = frame_box(buf, r, &title, "", focused, th);
+    let inner = pane_box(app, buf, r, 2, &title, "", focused, th);
     if inner.height < 4 || inner.width < 10 {
         return None;
     }
@@ -470,7 +484,7 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
         }
         app.hits.push((rr, Hit::ScmRow(ri)));
         let show_btns = hov || is_sel;
-        match rows[ri] {
+        match rows[ri].clone() {
             ScmRow::Header(g) => {
                 let gi = match g {
                     Group::Merge => 0,
@@ -499,12 +513,23 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
                     draw_row_buttons(app, buf, cx, yy, ri, btns, th);
                 }
             }
-            ScmRow::File(g, k) => {
+            ScmRow::Dir(g, path, label, depth) => {
+                let collapsed = app.repo().map(|r| r.scm.dir_collapsed.contains(&format!("{g:?}/{path}"))).unwrap_or(false);
+                let x0 = rr.x + 3 + depth * 2;
+                let mut right = rr.right().saturating_sub(1);
+                if show_btns {
+                    let btns: &[(&str, ScmBtn)] = match g {
+                        Group::Staged => &[("−", ScmBtn::Unstage)],
+                        Group::Changes => &[("↶", ScmBtn::Discard), ("+", ScmBtn::Stage)],
+                        Group::Merge => &[("+", ScmBtn::Stage)],
+                    };
+                    right = draw_row_buttons(app, buf, right, yy, ri, btns, th);
+                }
+                put_folder(buf, x0, yy, right.saturating_sub(x0 + 1), &label, collapsed, th);
+            }
+            ScmRow::File(g, k, depth) => {
                 let Some(fe) = st.group(g).get(k) else { continue };
-                let (dir, file) = match fe.path.rsplit_once('/') {
-                    Some((d, f)) => (d.to_string(), f.to_string()),
-                    None => (String::new(), fe.path.clone()),
-                };
+                let tree = app.tree_view;
                 let sc = theme::status_color(fe.code);
                 let mut name_style = fg(sc);
                 if fe.code == 'D' {
@@ -522,15 +547,57 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
                     let bx = draw_row_buttons(app, buf, letter_x.saturating_sub(1), yy, ri, btns, th);
                     avail = bx.saturating_sub(rr.x + 4);
                 }
-                let fw = put_trunc(buf, rr.x + 3, yy, avail, &file, name_style);
-                if !dir.is_empty() && fw + 2 < avail {
-                    put_trunc(buf, rr.x + 3 + fw + 1, yy, avail - fw - 1, &dir, fg(th.faint));
-                }
+                let x0 = rr.x + 3 + if tree { depth * 2 + 2 } else { 0 };
+                let avail = avail.saturating_sub(x0 - (rr.x + 3));
+                put_file(buf, x0, yy, avail, &fe.path, !tree, name_style, th);
             }
         }
     }
     scrollbar(buf, list, rows.len(), scroll, th);
     cursor
+}
+
+/// Draw a file name with its icon. In list mode the directory follows, dimmed.
+/// Returns the x after the drawn text.
+fn put_file(buf: &mut Buffer, x: u16, y: u16, maxw: u16, path: &str, show_dir: bool, name_style: Style, th: &Theme) -> u16 {
+    let (dir, file) = match path.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", path),
+    };
+    let mut cx = x;
+    let end = x + maxw;
+    if maxw > 3 {
+        if let Some(ic) = icons::for_path(path) {
+            put(buf, cx, y, 1, ic.glyph, fg(icon_color(ic, th)));
+            cx += 2;
+        }
+    }
+    cx += put_trunc(buf, cx, y, end.saturating_sub(cx), file, name_style);
+    if show_dir && !dir.is_empty() && cx + 3 < end {
+        cx += 1;
+        cx += put_trunc(buf, cx, y, end.saturating_sub(cx), dir, fg(th.faint));
+    }
+    cx
+}
+
+fn icon_color(ic: icons::Icon, th: &Theme) -> Color {
+    match ic.color {
+        None => th.dim,
+        Some(c) if theme::is_light() => theme::blend(c, Color::Rgb(0, 0, 0), 0.35),
+        Some(c) => c,
+    }
+}
+
+fn put_folder(buf: &mut Buffer, x: u16, y: u16, maxw: u16, label: &str, collapsed: bool, th: &Theme) -> u16 {
+    let mut cx = x;
+    let end = x + maxw;
+    put(buf, cx, y, 1, if collapsed { "›" } else { "⌄" }, fg(th.dim));
+    cx += 2;
+    if let Some(ic) = icons::folder(!collapsed) {
+        put(buf, cx, y, 1, ic.glyph, fg(icon_color(ic, th)));
+        cx += 2;
+    }
+    cx + put_trunc(buf, cx, y, end.saturating_sub(cx), label, fg(th.fg))
 }
 
 fn skip_cols(s: &str, n: usize) -> String {
@@ -572,29 +639,32 @@ struct Cols {
     commit: (u16, u16),
 }
 
-fn columns(inner: Rect, lanes: usize) -> Cols {
+fn columns(inner: Rect, lanes: usize, prefs: [u16; 4]) -> Cols {
     let w = inner.width;
-    let gw = ((lanes as u16) * 2 + 1).clamp(6, (w * 2 / 5).max(6));
-    let (mut dw, mut aw, mut cw) = (17u16, 16u16, 8u16);
-    let mut desc = w.saturating_sub(gw + dw + aw + cw + 4);
-    if desc < 30 {
+    let gw = if prefs[0] > 0 { prefs[0].clamp(4, (w * 2 / 3).max(4)) } else { ((lanes as u16) * 2 + 1).clamp(6, (w * 2 / 5).max(6)) };
+    let (mut dw, mut aw, mut cw) = (prefs[1], prefs[2], prefs[3]);
+    let gap = |c: u16| if c > 0 { 1 } else { 0 };
+    let rest = |dw: u16, aw: u16, cw: u16| w.saturating_sub(gw + 1 + dw + gap(dw) + aw + gap(aw) + cw + gap(cw));
+    // Too narrow: drop columns from the right, keeping room for the description.
+    let mut desc = rest(dw, aw, cw);
+    if desc < 20 {
         cw = 0;
-        desc = w.saturating_sub(gw + dw + aw + 3);
+        desc = rest(dw, aw, cw);
     }
-    if desc < 30 {
+    if desc < 20 {
         aw = 0;
-        desc = w.saturating_sub(gw + dw + 2);
+        desc = rest(dw, aw, cw);
     }
-    if desc < 24 {
+    if desc < 16 {
         dw = 0;
-        desc = w.saturating_sub(gw + 1);
+        desc = rest(dw, aw, cw);
     }
     let x = inner.x;
     let g = (x, gw);
     let d = (x + gw + 1, desc);
-    let da = (d.0 + desc + 1, dw);
-    let au = (da.0 + dw + if dw > 0 { 1 } else { 0 }, aw);
-    let co = (au.0 + aw + if aw > 0 { 1 } else { 0 }, cw);
+    let da = (d.0 + desc + gap(dw), dw);
+    let au = (da.0 + dw + gap(aw), aw);
+    let co = (au.0 + aw + gap(cw), cw);
     Cols { graph: g, desc: d, date: da, author: au, commit: co }
 }
 
@@ -604,7 +674,7 @@ fn draw_graph(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut 
         Some(rp) => (format!("GIT GRAPH · {}", rp.name), format!("⎇ {}", rp.branch_label())),
         None => ("GIT GRAPH".into(), String::new()),
     };
-    let inner = frame_box(buf, r, &title, &right, focused, th);
+    let inner = pane_box(app, buf, r, 3, &title, &right, focused, th);
     if inner.height < 3 || inner.width < 20 {
         return None;
     }
@@ -674,15 +744,30 @@ fn draw_graph(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut 
         })
         .max()
         .unwrap_or(1);
-    let cols = columns(inner, vis_lanes);
+    // Keep the last column free for the scrollbar.
+    let cols = columns(Rect { width: inner.width.saturating_sub(1), ..inner }, vis_lanes, app.graph_cols);
+    app.areas.gcols = [cols.graph, cols.desc, cols.date, cols.author, cols.commit];
+    areas.gcols = app.areas.gcols;
     let hy = inner.y + 1;
     let hs = bold(th.dim);
     bg(buf, row(inner, hy), th.sel_dim);
-    put(buf, cols.graph.0 + 1, hy, cols.graph.1, "Graph", hs);
+    app.hits.push((row(inner, hy), Hit::GraphHeader));
+    put(buf, cols.graph.0 + 1, hy, cols.graph.1.saturating_sub(1), "Graph", hs);
     put(buf, cols.desc.0, hy, cols.desc.1, "Description", hs);
     put(buf, cols.date.0, hy, cols.date.1, "Date", hs);
     put(buf, cols.author.0, hy, cols.author.1, "Author", hs);
     put(buf, cols.commit.0, hy, cols.commit.1, "Commit", hs);
+    // Draggable column edges (double-click resets, right-click for column options).
+    let edges = [(0usize, cols.graph.0 + cols.graph.1, true), (1, cols.date.0.saturating_sub(1), cols.date.1 > 0), (2, cols.author.0.saturating_sub(1), cols.author.1 > 0), (3, cols.commit.0.saturating_sub(1), cols.commit.1 > 0)];
+    for (k, ex, shown) in edges {
+        if !shown || ex >= inner.right() {
+            continue;
+        }
+        let er = Rect { x: ex, y: hy, width: 1, height: 1 };
+        let active = app.drag == Some(crate::app::Split::Col(k)) || hovered(app, er) || (app.mode == Mode::Resize && app.col_target == k && focused);
+        put(buf, ex, hy, 1, "│", if active { bold(th.accent) } else { fg(th.border) });
+        app.hits.push((er, Hit::Splitter(crate::app::Split::Col(k))));
+    }
 
     let list = Rect { x: inner.x, y: inner.y + 2, width: inner.width, height: inner.height - 2 };
     areas.graph_list = list;
@@ -935,34 +1020,50 @@ fn draw_detail_line(app: &App, buf: &mut Buffer, r: Rect, k: usize, dh: usize, t
         }
         return;
     }
-    let fi = repo.view.detail_scroll + line - 1;
-    let Some(f) = d.files.get(fi) else { return };
+    let rows = app.detail_rows();
+    let Some(frow) = rows.get(repo.view.detail_scroll + line - 1) else { return };
     let fr = Rect { x: rx, y, width: rw, height: 1 };
+    let (fi, depth) = match frow {
+        crate::tree::FRow::Dir { path, label, depth } => {
+            if hovered(app, fr) {
+                bg(buf, fr, th.hover);
+            }
+            let x0 = rx + depth * 2;
+            put_folder(buf, x0, y, fr.right().saturating_sub(x0), label, repo.view.detail_collapsed.contains(path), th);
+            hits.push((fr, Hit::DetailDir(path.clone())));
+            return;
+        }
+        crate::tree::FRow::File { idx, depth } => (*idx, *depth),
+    };
+    let Some(f) = d.files.get(fi) else { return };
+    let tree = app.tree_view;
     if repo.view.detail_sel == Some(fi) {
         bg(buf, fr, th.sel_bg);
     } else if hovered(app, fr) {
         bg(buf, fr, th.hover);
     }
     let sc = theme::status_color(f.code);
-    put(buf, rx, y, 1, &f.code.to_string(), bold(sc));
     let stats = match (f.added, f.deleted) {
         (Some(a), Some(dl)) => format!("+{a} −{dl}"),
         _ => String::new(),
     };
     let sw = stats.width() as u16;
-    let pw = rw.saturating_sub(sw + 3);
-    let path = match &f.orig {
-        Some(o) => format!("{o} → {}", f.path),
-        None => f.path.clone(),
-    };
-    let (dir, file) = match path.rsplit_once('/') {
-        Some((dd, ff)) => (format!("{dd}/"), ff.to_string()),
-        None => (String::new(), path.clone()),
-    };
-    let dw = if dir.width() as u16 + file.width() as u16 > pw { put_trunc(buf, rx + 2, y, pw.saturating_sub(file.width() as u16).max(4), &dir, fg(th.faint)) } else { put(buf, rx + 2, y, pw, &dir, fg(th.faint)) };
-    put_trunc(buf, rx + 2 + dw, y, pw.saturating_sub(dw), &file, fg(sc));
+    // status letter on the right like VSCode, then +/- counts
+    let letter_x = fr.right().saturating_sub(1);
+    put(buf, letter_x, y, 1, &f.code.to_string(), bold(sc));
+    let x0 = rx + if tree { depth * 2 + 2 } else { 0 };
+    let pw = letter_x.saturating_sub(x0 + sw + 2);
+    let mut name_style = fg(sc);
+    if f.code == 'D' {
+        name_style = name_style.add_modifier(Modifier::CROSSED_OUT);
+    }
+    let end = put_file(buf, x0, y, pw, &f.path, !tree, name_style, th);
+    if let Some(o) = &f.orig {
+        let o = o.rsplit('/').next().unwrap_or(o);
+        put_trunc(buf, end + 1, y, (x0 + pw).saturating_sub(end + 1), &format!("← {o}"), fg(th.faint));
+    }
     if sw > 0 {
-        let sx = fr.right().saturating_sub(sw);
+        let sx = letter_x.saturating_sub(sw + 1);
         if let Some((a, dl)) = stats.split_once(' ') {
             put(buf, sx, y, sw, a, fg(th.green));
             put(buf, sx + a.width() as u16 + 1, y, sw, dl, fg(th.red));
@@ -988,9 +1089,14 @@ fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut A
     let mut x = r.x + 2;
     let errs = app.out.unseen_errors;
     let tabs: [(String, Bottom); 2] = [("CHANGES".into(), Bottom::Changes), (if errs > 0 { format!("OUTPUT ✗{errs}") } else { "OUTPUT".into() }, Bottom::Output)];
-    for (label, b) in tabs {
+    for (ti, (label, b)) in tabs.into_iter().enumerate() {
         let active = app.bottom == b;
-        let w = label.width() as u16 + 2;
+        let num = format!(" {} ", ti + 4);
+        let nst = if active && focused { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim).add_modifier(Modifier::BOLD) };
+        put(buf, x, y, 3, &num, nst);
+        app.hits.push((Rect { x, y, width: 3, height: 1 }, Hit::Section(ti as u8 + 4)));
+        x += 3;
+        let w = label.width() as u16 + 1;
         let tr = Rect { x, y, width: w, height: 1 };
         let st = if active {
             Style::new().fg(if focused { th.accent } else { th.fg }).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
@@ -1001,7 +1107,7 @@ fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut A
         } else {
             fg(th.dim)
         };
-        put(buf, x, y, w, &format!(" {label} "), st);
+        put(buf, x, y, w, &format!("{label} "), st);
         app.hits.push((tr, Hit::BottomTab(b)));
         x += w + 1;
     }
@@ -1163,23 +1269,39 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let mut x = r.x;
     x += put(buf, x, r.y, r.width, mode, Style::new().fg(th.bg).bg(mc).add_modifier(Modifier::BOLD));
     x += 1;
+    // htop-style section strip: the number jumps there.
+    let cur = match app.focus {
+        Pane::Repos => 1,
+        Pane::Scm => 2,
+        Pane::Graph => 3,
+        Pane::Diff if app.bottom == Bottom::Output => 5,
+        Pane::Diff => 4,
+    };
+    if r.width > 70 {
+        for (n, label) in [(1u8, "Repos"), (2, "Source"), (3, "Graph"), (4, "Changes"), (5, "Output")] {
+            let sx = x;
+            x += put(buf, x, r.y, 1, &n.to_string(), bold(th.fg));
+            let st = if n == cur { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim) };
+            x += put(buf, x, r.y, 9, &format!("{label:<8}"), st);
+            app.hits.push((Rect { x: sx, y: r.y, width: x - sx, height: 1 }, Hit::Section(n)));
+        }
+        x += 1;
+    }
     let hints: Vec<(&str, &str)> = match (app.mode, app.editing) {
-        (Mode::Resize, _) => vec![("←↓↑→ hjkl", "Move border"), ("+ -", "Grow/Shrink"), ("Tab", "Pane"), ("Esc", "Done")],
+        (Mode::Resize, _) if app.focus == Pane::Graph => vec![("hjkl", "Border"), ("+ -", "Grow"), ("c", COL_NAMES[app.col_target]), ("< >", "Width"), ("0", "Reset cols"), ("Esc", "Done")],
+        (Mode::Resize, _) => vec![("←↓↑→ hjkl", "Move border"), ("+ -", "Grow/Shrink"), ("Tab", "Pane"), ("c", "Graph columns"), ("Esc", "Done")],
         (_, Editing::Message) => vec![("Ctrl+Enter", "Commit"), ("Enter", "New line"), ("Esc", "Done"), ("Alt+hjkl", "Focus")],
         (_, Editing::Find) => vec![("Enter", "Next"), ("↑", "Prev"), ("Esc", "Close")],
         _ => {
-            let mut v = vec![("Tab", "Pane"), ("Alt+hjkl", "Focus"), ("Ctrl+n", "Resize"), ("Alt+f", "Fullscreen"), ("[ ]", "Repo")];
+            let mut v = vec![];
             match app.focus {
-                Pane::Scm => v.extend([("Space", "Stage"), ("d", "Discard"), ("i", "Message"), ("c", "Commit")]),
-                Pane::Graph => v.extend([("Enter", "Details"), ("m", "Actions"), ("/", "Find")]),
+                Pane::Scm => v.extend([("Space", "Stage"), ("d", "Discard"), ("i", "Message"), ("c", "Commit"), ("v", if app.tree_view { "List" } else { "Tree" })]),
+                Pane::Graph => v.extend([("Enter", "Details"), ("J/K", "Files"), ("m", "Actions"), ("/", "Find")]),
                 Pane::Repos => v.extend([("j/k", "Switch"), ("m", "Actions"), ("a", "Add")]),
-                Pane::Diff if app.bottom == Bottom::Output => v.extend([("j/k", "Scroll"), ("G", "Follow"), ("v", "Background"), ("x", "Clear"), ("c", "Changes")]),
-                Pane::Diff => v.extend([("j/k", "Scroll"), ("{ }", "Hunk"), ("O", "Output")]),
+                Pane::Diff if app.bottom == Bottom::Output => v.extend([("j/k", "Scroll"), ("G", "Follow"), ("v", "Background"), ("x", "Clear")]),
+                Pane::Diff => v.extend([("j/k", "Scroll"), ("{ }", "Hunk")]),
             }
-            if app.focus != Pane::Diff {
-                v.push(("O", "Output"));
-            }
-            v.extend([("T", "Theme"), ("?", "Help"), ("q", "Quit")]);
+            v.extend([("[ ]", "Repo"), ("Ctrl+n", "Resize"), ("z", "Zoom"), ("F1", "Help"), ("q", "Quit")]);
             v
         }
     };
@@ -1236,6 +1358,7 @@ fn draw_menu(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
     }
     let items: Vec<(String, String, bool, Option<bool>, bool)> = m.items.iter().map(|i| (i.label.clone(), i.hint.clone(), i.enabled, i.checked, i.is_sep())).collect();
     let sel = m.sel;
+    let numbered = m.numbered();
     app.hits.push((r, Hit::MenuArea));
     for (vi, (i, (label, hint, enabled, checked, sep))) in items.iter().enumerate().skip(scroll).take(vis).enumerate() {
         let yy = inner.y + vi as u16;
@@ -1254,11 +1377,16 @@ fn draw_menu(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
         } else {
             fg(th.faint)
         };
-        let mark = match checked {
-            Some(true) => "✓",
-            _ => " ",
-        };
-        put(buf, rr.x + 1, yy, 1, mark, st);
+        match checked {
+            Some(true) => {
+                put(buf, rr.x + 1, yy, 1, "✓", st);
+            }
+            _ => {
+                if let Some(n) = numbered.iter().position(|k| *k == i) {
+                    put(buf, rr.x + 1, yy, 1, &(n + 1).to_string(), if i == sel { st } else { fg(th.faint) });
+                }
+            }
+        }
         let hw = hint.width() as u16;
         put_trunc(buf, rr.x + 3, yy, rr.width.saturating_sub(4 + hw + 1), label, st);
         if hw > 0 {
@@ -1391,6 +1519,7 @@ fn draw_dialog(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) -> Optio
 fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
     let sections: &[(&str, &[(&str, &str)])] = &[
         ("Global", &[
+            ("1-5  (Alt+1-5 anywhere)", "Jump: Repos Source Graph Changes Output"),
             ("Tab / Shift+Tab", "Cycle pane focus"),
             ("Alt+h/j/k/l, Alt+arrows", "Move focus (zellij style)"),
             ("Ctrl+n", "Resize mode: hjkl/arrows move borders, +/- grow"),
@@ -1401,20 +1530,32 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("R", "Refresh everything"),
             ("i", "Write commit message"),
             ("O", "Git OUTPUT panel (every git command, errors)"),
-            ("T", "Color theme picker (live preview)"),
-            ("m . Menu, right-click", "Context menu"),
+            ("T / I", "Color theme / file icon theme (live preview)"),
+            ("v", "File lists: tree or list"),
+            ("m . Menu F9, right-click", "Context menu (1-9 or first letter picks)"),
             ("q, Ctrl+c", "Quit"),
         ]),
+        ("Function keys (htop style)", &[
+            ("F1 / F2 / F3", "Help / Commit message / Find"),
+            ("F4", "Tree or list view"),
+            ("F5", "Refresh everything"),
+            ("F6", "Branches menu"),
+            ("F7 / F8", "Pull / Push"),
+            ("F9", "Context menu"),
+            ("F10", "Quit"),
+        ]),
         ("Source Control", &[
-            ("Ctrl+Enter / Alt+Enter / Ctrl+s", "Commit"),
-            ("Space / s", "Stage or unstage"),
+            ("Ctrl+Enter, Ctrl+s", "Commit (Alt+Enter too)"),
+            ("Space / s", "Stage or unstage (file, folder or group)"),
+            ("h / l", "Collapse / expand folder (h on a file: parent)"),
             ("d", "Discard changes"),
             ("a / u", "Stage all / unstage all"),
             ("c", "Primary action (Commit / Sync / Publish)"),
         ]),
         ("Git Graph", &[
-            ("Enter / click", "Expand commit details"),
-            ("J / K", "Next / previous changed file"),
+            ("Enter / l, Esc / h", "Expand / close commit details"),
+            ("J / K  (l when open)", "Next / previous changed file, Enter opens its diff"),
+            ("y", "Copy commit hash"),
             ("o", "Checkout branch or commit"),
             ("b / t", "Create branch / tag here"),
             ("r", "Toggle remote branches"),
@@ -1422,30 +1563,40 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("/  n  N", "Find, next, previous"),
             ("double-click label", "Checkout branch"),
         ]),
-        ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("wheel", "Scroll")]),
+        ("Resize (Ctrl+n)", &[("hjkl / arrows, + -", "Move borders, grow / shrink pane"), ("c  < >  0", "Graph column: pick, narrow / widen, reset")]),
+        ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll")]),
     ];
-    let lines: usize = sections.iter().map(|(_, v)| v.len() + 2).sum();
-    let w = 76.min(area.width.saturating_sub(2));
+    // Two columns when there is room: Global on the left, the rest on the right.
+    let two = area.width >= 130;
+    let col_lines = |secs: &[(&str, &[(&str, &str)])]| secs.iter().map(|(_, v)| v.len() + 2).sum::<usize>();
+    let (left, right): (&[_], &[_]) = if two { (&sections[..2], &sections[2..]) } else { (sections, &[]) };
+    let lines = col_lines(left).max(col_lines(right));
+    let colw: u16 = if two { (area.width.saturating_sub(7) / 2).min(84) } else { 76 };
+    let w = (if two { colw * 2 + 3 } else { colw + 2 }).min(area.width.saturating_sub(2));
     let h = (lines as u16 + 2).min(area.height);
     let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
     shadow_box(buf, r, th);
     let inner = frame_box(buf, r, "anygit — Keyboard & Mouse", "any key to close", true, th);
     app.hits.push((r, Hit::Help));
-    let mut y = inner.y;
-    for (title, items) in sections {
-        if y >= inner.bottom() {
-            break;
-        }
-        put(buf, inner.x + 1, y, inner.width, title, bold(th.accent));
-        y += 1;
-        for (k, d) in *items {
+    for (ci, secs) in [left, right].into_iter().enumerate() {
+        let x0 = inner.x + ci as u16 * (colw + 1);
+        let cw = if two { colw } else { inner.width };
+        let mut y = inner.y;
+        for (title, items) in secs {
             if y >= inner.bottom() {
                 break;
             }
-            put(buf, inner.x + 3, y, 34, k, bold(th.fg));
-            put(buf, inner.x + 38, y, inner.width.saturating_sub(39), d, fg(th.dim));
+            put(buf, x0 + 1, y, cw, title, bold(th.accent));
+            y += 1;
+            for (k, d) in *items {
+                if y >= inner.bottom() {
+                    break;
+                }
+                put(buf, x0 + 2, y, 24, k, bold(th.fg));
+                put_trunc(buf, x0 + 27, y, cw.saturating_sub(28), d, fg(th.dim));
+                y += 1;
+            }
             y += 1;
         }
-        y += 1;
     }
 }

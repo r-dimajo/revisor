@@ -69,6 +69,12 @@ pub fn set(name: &str) -> bool {
     }
 }
 
+/// True for light backgrounds (icons and accents get darkened for contrast).
+pub fn is_light() -> bool {
+    let th = t();
+    luminance(th.bg) > 0.5 && matches!(th.bg, Color::Rgb(..))
+}
+
 pub fn graph_color(i: u8) -> Color {
     let th = t();
     if i == crate::graph::COLOR_UNCOMMITTED { th.dim } else { th.graph[i as usize % th.graph.len()] }

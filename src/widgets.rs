@@ -267,6 +267,21 @@ impl Menu {
         let t = self.title.as_ref().map(|t| t.width() + 4).unwrap_or(0);
         (w.max(t) + 2).min(70) as u16
     }
+    /// Indices of the entries reachable with the 1-9 keys (enabled, not separators).
+    pub fn numbered(&self) -> Vec<usize> {
+        self.items.iter().enumerate().filter(|(_, i)| i.enabled && !i.is_sep()).map(|(k, _)| k).take(9).collect()
+    }
+
+    pub fn select_edge(&mut self, last: bool) {
+        let mut it: Vec<usize> = self.items.iter().enumerate().filter(|(_, i)| i.enabled && !i.is_sep()).map(|(k, _)| k).collect();
+        if last {
+            it.reverse();
+        }
+        if let Some(i) = it.first() {
+            self.sel = *i;
+        }
+    }
+
     pub fn move_sel(&mut self, d: i32) {
         if self.items.is_empty() {
             return;

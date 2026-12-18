@@ -3,7 +3,9 @@
 mod app;
 mod git;
 mod graph;
+mod icons;
 mod theme;
+mod tree;
 mod ui;
 mod widgets;
 
@@ -29,6 +31,8 @@ current directory). VSCode .code-workspace files are supported.
 OPTIONS:
     --depth N      Folder scan depth (default 3)
     --theme NAME   Color theme for this session
+    --icons NAME   File icons: seti, material, codicons, dots, none
+    --no-icons     Same as --icons none
     -h, --help     Show this help
     -V, --version  Show version
 ";
@@ -38,6 +42,7 @@ fn main() -> Result<()> {
     let mut paths: Vec<PathBuf> = vec![];
     let mut depth = 3usize;
     let mut theme_arg: Option<String> = None;
+    let mut icons_arg: Option<String> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "-h" | "--help" => {
@@ -50,6 +55,8 @@ fn main() -> Result<()> {
             }
             "--depth" => depth = args.next().and_then(|d| d.parse().ok()).unwrap_or(depth),
             "--theme" => theme_arg = args.next(),
+            "--no-icons" => icons_arg = Some("none".into()),
+            "--icons" => icons_arg = args.next(),
             "themes" if paths.is_empty() => {
                 let cur = theme::load_config_theme().unwrap_or_else(|| theme::BUILTIN[0].0.into());
                 for (n, builtin) in theme::list() {
@@ -93,6 +100,22 @@ fn main() -> Result<()> {
         if !theme::set(&t) {
             eprintln!("warning: unknown theme '{t}', using default (see `anygit themes`)");
             std::thread::sleep(Duration::from_millis(800));
+        }
+    }
+
+    // File icon set: config (`icons = "material"`, or a legacy bool), then the CLI.
+    match theme::config_get("icons") {
+        Some(toml::Value::String(s)) => {
+            icons::set_style(&s);
+        }
+        Some(toml::Value::Boolean(false)) => {
+            icons::set_style("none");
+        }
+        _ => {}
+    }
+    if let Some(name) = icons_arg {
+        if !icons::set_style(&name) {
+            anyhow::bail!("unknown icon set '{name}' (choose from: {})", icons::STYLES.join(", "));
         }
     }
 
