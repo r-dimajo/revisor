@@ -1,0 +1,3033 @@
+//! Application state, background jobs, git actions and input handling.
+
+use crate::git::{self, DetailFile, Details, DiffTarget, FileEntry, Group, LogData, LogOptions, Node, NodeKind, RefKind, RepoState, Status};
+use crate::graph::{self, Layout};
+use crate::widgets::{Dialog, Field, Menu, MenuItem, TextEdit, item};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+pub const UNCOMMITTED: &str = "*uncommitted*";
+const PAGE: usize = 1000;
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Repos,
+    Scm,
+    Graph,
+    Diff,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Split {
+    Side,
+    ReposScm,
+    GraphDiff,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Resize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScmBtn {
+    Stage,
+    Unstage,
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Branches,
+    Remotes,
+    Compact,
+    Find,
+    Refresh,
+    Fetch,
+    Pull,
+    Push,
+}
+
+/// Tabs of the bottom-right panel (like VSCode's panel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bottom {
+    Changes,
+    Output,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutBtn {
+    Verbose,
+    Clear,
+    Follow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutKind {
+    Ok,
+    Failed,
+    Background,
+    Stdout,
+    Stderr,
+    StderrFailed,
+}
+
+#[derive(Clone, Debug)]
+pub struct OutLine {
+    pub kind: OutKind,
+    pub time: String,
+    pub repo: String,
+    pub text: String,
+    pub meta: String,
+}
+
+#[derive(Default)]
+pub struct OutputView {
+    pub lines: Vec<OutLine>,
+    pub scroll: usize,
+    /// Stick to the bottom as new output arrives.
+    pub follow: bool,
+    /// Also show background (refresh) commands.
+    pub verbose: bool,
+    pub built_seq: u64,
+    pub built_verbose: bool,
+    /// Failed user commands not seen yet (badge on the OUTPUT tab).
+    pub unseen_errors: usize,
+    pub seen_seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateBtn {
+    Continue,
+    Skip,
+    Abort,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hit {
+    Pane(Pane),
+    Splitter(Split),
+    RepoRow(usize),
+    AddRepo,
+    MsgBox,
+    CommitBtn,
+    CommitDrop,
+    State(StateBtn),
+    ScmRow(usize),
+    ScmRowBtn(usize, ScmBtn),
+    Tool(Tool),
+    GraphRow(usize),
+    GraphRef(usize, usize),
+    DetailFile(usize),
+    DetailClose,
+    DetailArea,
+    LoadMore,
+    FindBox,
+    BottomTab(Bottom),
+    Out(OutBtn),
+    MenuItem(usize),
+    MenuArea,
+    DialogField(usize),
+    DialogBtn(bool),
+    DialogArea,
+    Help,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScmRow {
+    Header(Group),
+    File(Group, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DRow {
+    Node(usize),
+    Detail(usize),
+    /// Connector row under a commit (spacious graph).
+    Trans(usize),
+    LoadMore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffKind {
+    Meta,
+    Hunk,
+    Add,
+    Del,
+    Ctx,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiffLine {
+    pub kind: DiffKind,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    Nothing,
+    ClearMessage,
+}
+
+pub enum Msg {
+    Status { repo: u64, result: Result<Status, String> },
+    Log { repo: u64, generation: u64, result: Result<LogData, String> },
+    Details { repo: u64, id: String, result: Result<Details, String> },
+    Diff { generation: u64, result: Result<Vec<DiffLine>, String> },
+    OpDone { repo: u64, label: String, result: Result<String, String>, after: After },
+}
+
+#[derive(Default)]
+pub struct GraphView {
+    pub sel: usize,
+    pub sel_id: Option<String>,
+    pub scroll: usize,
+    pub expanded: Option<String>,
+    pub details: Option<Details>,
+    pub details_err: Option<String>,
+    pub detail_sel: Option<usize>,
+    pub detail_scroll: usize,
+    pub show_remotes: bool,
+    pub branch_filter: Option<String>,
+    pub max: usize,
+    pub find: Option<TextEdit>,
+    pub find_query: String,
+}
+
+pub struct ScmView {
+    pub msg: TextEdit,
+    pub sel: usize,
+    pub scroll: usize,
+    pub collapsed: [bool; 3],
+}
+
+pub struct Repo {
+    pub id: u64,
+    pub path: PathBuf,
+    pub name: String,
+    pub git_dir: PathBuf,
+    pub status: Option<Status>,
+    pub status_pending: bool,
+    pub last_status: Option<Instant>,
+    pub status_err: Option<String>,
+    pub log: Option<LogData>,
+    pub log_pending: bool,
+    pub log_generation: u64,
+    pub log_fp: Option<u64>,
+    pub log_stale: bool,
+    pub log_err: Option<String>,
+    pub nodes: Vec<Node>,
+    pub layout: Layout,
+    pub layout_dirty_count: Option<usize>,
+    pub view: GraphView,
+    pub scm: ScmView,
+    pub busy: Vec<String>,
+}
+
+impl Repo {
+    fn new(id: u64, path: PathBuf) -> Self {
+        let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let git_dir = git::absolute_git_dir(&path).unwrap_or_else(|| path.join(".git"));
+        Repo {
+            id,
+            path,
+            name,
+            git_dir,
+            status: None,
+            status_pending: false,
+            last_status: None,
+            status_err: None,
+            log: None,
+            log_pending: false,
+            log_generation: 0,
+            log_fp: None,
+            log_stale: true,
+            log_err: None,
+            nodes: vec![],
+            layout: Layout::default(),
+            layout_dirty_count: None,
+            view: GraphView { show_remotes: true, max: PAGE, ..Default::default() },
+            scm: ScmView { msg: TextEdit::new(true), sel: 0, scroll: 0, collapsed: [false; 3] },
+            busy: vec![],
+        }
+    }
+    pub fn branch_label(&self) -> String {
+        match &self.status {
+            Some(s) => match (&s.branch, &s.head_oid) {
+                (Some(b), _) => b.clone(),
+                (None, Some(o)) => format!("{}…", &o[..8.min(o.len())]),
+                (None, None) => "—".into(),
+            },
+            None => "…".into(),
+        }
+    }
+    pub fn current_branch(&self) -> Option<String> {
+        self.status.as_ref().and_then(|s| s.branch.clone())
+    }
+    pub fn remotes(&self) -> Vec<String> {
+        self.log.as_ref().map(|l| l.remotes.clone()).unwrap_or_default()
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Areas {
+    pub main: Rect,
+    pub repos: Rect,
+    pub scm: Rect,
+    pub graph: Rect,
+    pub diff: Rect,
+    pub status: Rect,
+    /// Rows of the graph list (excluding toolbar/header).
+    pub graph_list: Rect,
+    pub scm_list: Rect,
+    pub msg_box: Rect,
+    pub diff_body: Rect,
+    pub find_box: Rect,
+}
+
+pub struct DiffView {
+    pub title: String,
+    pub repo: Option<u64>,
+    pub target: Option<DiffTarget>,
+    pub lines: Vec<DiffLine>,
+    pub scroll: usize,
+    pub hscroll: usize,
+    pub generation: u64,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+pub struct Foreground {
+    pub dir: PathBuf,
+    pub program: String,
+    pub args: Vec<String>,
+    pub pause: bool,
+    pub repo: u64,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    pub at: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Editing {
+    None,
+    Message,
+    Find,
+}
+
+pub struct App {
+    pub repos: Vec<Repo>,
+    pub active: usize,
+    next_id: u64,
+    pub focus: Pane,
+    pub repos_scroll: usize,
+    /// One row per commit (no connector rows between commits).
+    pub graph_compact: bool,
+    pub last_left: Pane,
+    pub last_right: Pane,
+    pub mode: Mode,
+    pub editing: Editing,
+    pub side: f32,
+    pub repos_h: f32,
+    pub diff_h: f32,
+    pub maximized: Option<Pane>,
+    pub areas: Areas,
+    pub hits: Vec<(Rect, Hit)>,
+    pub hover: Option<(u16, u16)>,
+    hover_hit: Option<Hit>,
+    pub drag: Option<Split>,
+    pub menu: Option<Menu>,
+    pub dialog: Option<Dialog>,
+    pub help: bool,
+    pub diff: DiffView,
+    pub toast: Option<Toast>,
+    pub foreground: Option<Foreground>,
+    pub bottom: Bottom,
+    pub out: OutputView,
+    pub should_quit: bool,
+    /// Theme active before the picker opened (restored on cancel).
+    pub theme_orig: Option<String>,
+    /// Re-read this theme after the foreground editor exits.
+    pub reload_theme_after_fg: Option<String>,
+    pub dirty: bool,
+    pub spinner: usize,
+    pub root: PathBuf,
+    last_click: Option<(Instant, u16, u16)>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    diff_generation: u64,
+}
+
+fn a(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Core
+// ---------------------------------------------------------------------------
+
+impl App {
+    pub fn new(paths: Vec<PathBuf>, root: PathBuf) -> Self {
+        let (tx, rx) = channel();
+        let mut app = App {
+            repos: vec![],
+            active: 0,
+            next_id: 1,
+            focus: Pane::Graph,
+            repos_scroll: 0,
+            graph_compact: crate::theme::config_get("compact_graph").and_then(|v| v.as_bool()).unwrap_or(false),
+            last_left: Pane::Repos,
+            last_right: Pane::Graph,
+            mode: Mode::Normal,
+            editing: Editing::None,
+            side: 0.28,
+            repos_h: 0.30,
+            diff_h: 0.38,
+            maximized: None,
+            areas: Areas::default(),
+            hits: vec![],
+            hover: None,
+            hover_hit: None,
+            drag: None,
+            menu: None,
+            dialog: None,
+            help: false,
+            diff: DiffView { title: String::new(), repo: None, target: None, lines: vec![], scroll: 0, hscroll: 0, generation: 0, loading: false, error: None },
+            toast: None,
+            foreground: None,
+            bottom: Bottom::Changes,
+            out: OutputView { follow: true, ..Default::default() },
+            should_quit: false,
+            theme_orig: None,
+            reload_theme_after_fg: None,
+            dirty: true,
+            spinner: 0,
+            root: root.clone(),
+            last_click: None,
+            tx,
+            rx,
+            diff_generation: 0,
+        };
+        for p in paths {
+            app.add_repo(p);
+        }
+        // Start on the repo that contains the working directory, if any.
+        if let Ok(cwd) = std::env::current_dir().and_then(|c| c.canonicalize()) {
+            if let Some(i) = app.repos.iter().enumerate().filter(|(_, r)| cwd.starts_with(&r.path)).max_by_key(|(_, r)| r.path.as_os_str().len()).map(|(i, _)| i) {
+                app.active = i;
+            }
+        }
+        for i in 0..app.repos.len() {
+            app.request_status(i);
+        }
+        app.request_log(app.active);
+        app
+    }
+
+    pub fn add_repo(&mut self, p: PathBuf) -> Option<usize> {
+        if self.repos.iter().any(|r| r.path == p) {
+            return self.repos.iter().position(|r| r.path == p);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.repos.push(Repo::new(id, p));
+        Some(self.repos.len() - 1)
+    }
+
+    fn idx(&self, id: u64) -> Option<usize> {
+        self.repos.iter().position(|r| r.id == id)
+    }
+
+    pub fn repo(&self) -> Option<&Repo> {
+        self.repos.get(self.active)
+    }
+    pub fn repo_mut(&mut self) -> Option<&mut Repo> {
+        self.repos.get_mut(self.active)
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toast = Some(Toast { text: text.into(), error, at: Instant::now() });
+        self.dirty = true;
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.repos.iter().any(|r| !r.busy.is_empty())
+    }
+
+    /// Periodic work: refresh statuses, expire toasts, animate spinner.
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        for i in 0..self.repos.len() {
+            let r = &self.repos[i];
+            let every = if i == self.active { Duration::from_millis(2000) } else { Duration::from_secs(8) };
+            if !r.status_pending && r.busy.is_empty() && r.last_status.map(|t| now - t > every).unwrap_or(true) {
+                self.request_status(i);
+            }
+        }
+        if let Some(t) = &self.toast {
+            if now - t.at > Duration::from_secs(if t.error { 8 } else { 4 }) {
+                self.toast = None;
+                self.dirty = true;
+            }
+        }
+        if self.is_busy() {
+            self.spinner = self.spinner.wrapping_add(1);
+            self.dirty = true;
+        }
+    }
+
+    pub fn drain(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            self.on_msg(m);
+            self.dirty = true;
+        }
+        if git::log_seq() != self.out.built_seq {
+            self.rebuild_output();
+        }
+    }
+
+    // --- job requests -----------------------------------------------------
+
+    pub fn request_status(&mut self, i: usize) {
+        let Some(r) = self.repos.get_mut(i) else { return };
+        if r.status_pending {
+            return;
+        }
+        r.status_pending = true;
+        let (id, path, gd, tx) = (r.id, r.path.clone(), r.git_dir.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let result = git::load_status(&path, &gd).map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Status { repo: id, result });
+        });
+    }
+
+    pub fn request_log(&mut self, i: usize) {
+        let Some(r) = self.repos.get_mut(i) else { return };
+        r.log_generation += 1;
+        r.log_pending = true;
+        r.log_stale = false;
+        let opts = LogOptions { max: r.view.max, show_remotes: r.view.show_remotes, branch_filter: r.view.branch_filter.clone() };
+        let (id, generation, path, tx) = (r.id, r.log_generation, r.path.clone(), self.tx.clone());
+        let fp = r.status.as_ref().map(|s| s.fingerprint);
+        r.log_fp = fp;
+        std::thread::spawn(move || {
+            let result = git::load_log(&path, &opts).map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Log { repo: id, generation, result });
+        });
+    }
+
+    fn request_details(&mut self, i: usize, node: &Node) {
+        let r = &mut self.repos[i];
+        r.view.details = None;
+        r.view.details_err = None;
+        r.view.detail_sel = None;
+        r.view.detail_scroll = 0;
+        if node.kind == NodeKind::Uncommitted {
+            r.view.details = r.status.as_ref().map(uncommitted_details);
+            return;
+        }
+        let (id, path, cid, tx) = (r.id, r.path.clone(), node.id.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let result = git::load_details(&path, &cid, None).map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Details { repo: id, id: cid, result });
+        });
+    }
+
+    pub fn open_diff(&mut self, repo_idx: usize, target: DiffTarget, title: String) {
+        let Some(r) = self.repos.get(repo_idx) else { return };
+        let same = self.diff.repo == Some(r.id) && self.diff.target.as_ref().map(|t| format!("{t:?}")) == Some(format!("{target:?}"));
+        self.diff_generation += 1;
+        self.diff.generation = self.diff_generation;
+        if !same {
+            self.diff.scroll = 0;
+            self.diff.hscroll = 0;
+        }
+        self.diff.title = title;
+        self.diff.repo = Some(r.id);
+        self.diff.target = Some(target.clone());
+        self.diff.loading = true;
+        let (path, tx, generation) = (r.path.clone(), self.tx.clone(), self.diff_generation);
+        std::thread::spawn(move || {
+            let result = git::load_diff(&path, &target).map(|s| parse_diff(&s)).map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Diff { generation, result });
+        });
+    }
+
+    fn refresh_diff(&mut self) {
+        if let (Some(rid), Some(t)) = (self.diff.repo, self.diff.target.clone()) {
+            if let Some(i) = self.idx(rid) {
+                if !matches!(t, DiffTarget::Revs { .. }) {
+                    let title = self.diff.title.clone();
+                    self.open_diff(i, t, title);
+                }
+            }
+        }
+    }
+
+    /// Run a sequence of git invocations in the background for repo `i`.
+    pub fn op(&mut self, i: usize, label: &str, steps: Vec<(Vec<String>, Option<String>)>, after: After) {
+        let Some(r) = self.repos.get_mut(i) else { return };
+        r.busy.push(label.to_string());
+        let (id, path, tx, label) = (r.id, r.path.clone(), self.tx.clone(), label.to_string());
+        std::thread::spawn(move || {
+            git::mark_user_thread();
+            let mut out = String::new();
+            let mut result = Ok(String::new());
+            for (args, input) in steps {
+                let argv: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                match git::run_codes(&path, &argv, input.as_deref(), &[0]) {
+                    Ok(s) => out.push_str(&s),
+                    Err(e) => {
+                        result = Err(e.to_string());
+                        break;
+                    }
+                }
+            }
+            let result = result.map(|_| out);
+            let _ = tx.send(Msg::OpDone { repo: id, label, result, after });
+        });
+        self.dirty = true;
+    }
+
+    fn op_active(&mut self, label: &str, args: Vec<String>) {
+        self.op(self.active, label, vec![(args, None)], After::Nothing);
+    }
+
+    fn op_steps(&mut self, label: &str, steps: Vec<Vec<String>>) {
+        self.op(self.active, label, steps.into_iter().map(|s| (s, None)).collect(), After::Nothing);
+    }
+
+    // --- message handling -------------------------------------------------
+
+    fn on_msg(&mut self, m: Msg) {
+        match m {
+            Msg::Status { repo, result } => {
+                let Some(i) = self.idx(repo) else { return };
+                let r = &mut self.repos[i];
+                r.status_pending = false;
+                r.last_status = Some(Instant::now());
+                match result {
+                    Ok(st) => {
+                        let fp_changed = r.log_fp != Some(st.fingerprint);
+                        let changed = r.status.as_ref().map(|o| o.staged != st.staged || o.unstaged != st.unstaged || o.conflicts != st.conflicts).unwrap_or(true);
+                        if st.state.is_some() && r.scm.msg.is_empty() {
+                            if let Ok(m) = std::fs::read_to_string(r.git_dir.join("MERGE_MSG")) {
+                                let m: String = m.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
+                                r.scm.msg.set_text(m.trim_end());
+                            }
+                        }
+                        r.status = Some(st);
+                        r.status_err = None;
+                        if fp_changed {
+                            r.log_stale = true;
+                        }
+                        self.rebuild_graph(i);
+                        if r_is_active(i, self.active) && self.repos[i].log_stale && !self.repos[i].log_pending {
+                            self.request_log(i);
+                        }
+                        if changed && i == self.active {
+                            self.clamp_scm();
+                            self.refresh_diff();
+                            if self.repos[i].view.expanded.as_deref() == Some(UNCOMMITTED) {
+                                let st = self.repos[i].status.as_ref().map(uncommitted_details);
+                                self.repos[i].view.details = st;
+                            }
+                        }
+                    }
+                    Err(e) => r.status_err = Some(e),
+                }
+            }
+            Msg::Log { repo, generation, result } => {
+                let Some(i) = self.idx(repo) else { return };
+                let r = &mut self.repos[i];
+                if generation != r.log_generation {
+                    return;
+                }
+                r.log_pending = false;
+                match result {
+                    Ok(l) => {
+                        r.log = Some(l);
+                        r.log_err = None;
+                        r.layout_dirty_count = None;
+                        self.rebuild_graph(i);
+                    }
+                    Err(e) => r.log_err = Some(e),
+                }
+            }
+            Msg::Details { repo, id, result } => {
+                let Some(i) = self.idx(repo) else { return };
+                let r = &mut self.repos[i];
+                if r.view.expanded.as_deref() != Some(&id) {
+                    return;
+                }
+                match result {
+                    Ok(d) => r.view.details = Some(d),
+                    Err(e) => r.view.details_err = Some(e),
+                }
+                if i == self.active {
+                    self.ensure_graph_visible();
+                }
+            }
+            Msg::Diff { generation, result } => {
+                if generation != self.diff.generation {
+                    return;
+                }
+                self.diff.loading = false;
+                match result {
+                    Ok(lines) => {
+                        self.diff.lines = lines;
+                        self.diff.error = None;
+                        self.diff.scroll = self.diff.scroll.min(self.diff.lines.len().saturating_sub(1));
+                    }
+                    Err(e) => {
+                        self.diff.lines.clear();
+                        self.diff.error = Some(e);
+                    }
+                }
+            }
+            Msg::OpDone { repo, label, result, after } => {
+                let Some(i) = self.idx(repo) else { return };
+                let r = &mut self.repos[i];
+                if let Some(p) = r.busy.iter().position(|b| *b == label) {
+                    r.busy.remove(p);
+                }
+                let name = r.name.clone();
+                match result {
+                    Ok(out) => {
+                        if after == After::ClearMessage {
+                            r.scm.msg.clear();
+                        }
+                        let _ = out;
+                        self.toast(format!("✓ {label} ({name})"), false);
+                    }
+                    Err(e) => {
+                        self.toast(format!("✗ {label} failed ({name})"), true);
+                        let mut d = Dialog::new(format!("Git: {label} failed ({name})"), e).ok("Show Output", |app, _| app.show_output());
+                        d.cancel_label = "Close".into();
+                        self.dialog = Some(d);
+                    }
+                }
+                self.repos[i].last_status = None;
+                self.repos[i].status_pending = false;
+                self.request_status(i);
+                self.repos[i].log_stale = true;
+                if i == self.active {
+                    self.request_log(i);
+                }
+            }
+        }
+    }
+
+    /// Rebuild graph nodes (log + uncommitted node) and the lane layout.
+    pub fn rebuild_graph(&mut self, i: usize) {
+        let r = &mut self.repos[i];
+        let dirty = r.status.as_ref().map(|s| s.change_count()).unwrap_or(0);
+        let Some(log) = &r.log else { return };
+        if r.layout_dirty_count == Some(dirty) && !r.nodes.is_empty() {
+            return;
+        }
+        let mut nodes = Vec::with_capacity(log.nodes.len() + 1);
+        if dirty > 0 && r.view.branch_filter.is_none() {
+            nodes.push(Node {
+                kind: NodeKind::Uncommitted,
+                id: UNCOMMITTED.into(),
+                parents: log.head.iter().cloned().collect(),
+                author: "*".into(),
+                email: String::new(),
+                time: chrono::Utc::now().timestamp(),
+                subject: format!("Uncommitted Changes ({dirty})"),
+                refs: vec![],
+            });
+        }
+        nodes.extend(log.nodes.iter().cloned());
+        r.layout = graph::layout(&nodes);
+        r.nodes = nodes;
+        r.layout_dirty_count = Some(dirty);
+        // Keep the selection on the same commit.
+        let target = r.view.sel_id.clone();
+        if let Some(t) = target {
+            if let Some(p) = r.nodes.iter().position(|n| n.id == t) {
+                r.view.sel = p;
+            }
+        }
+        r.view.sel = r.view.sel.min(r.nodes.len().saturating_sub(1));
+        if let Some(e) = &r.view.expanded {
+            if !r.nodes.iter().any(|n| &n.id == e) {
+                r.view.expanded = None;
+                r.view.details = None;
+            }
+        }
+    }
+
+    pub fn set_active(&mut self, i: usize) {
+        if i >= self.repos.len() {
+            return;
+        }
+        if i != self.active && self.editing == Editing::Message {
+            self.editing = Editing::None;
+        }
+        self.active = i;
+        let h = self.areas.repos.height.saturating_sub(2) as usize;
+        if i < self.repos_scroll {
+            self.repos_scroll = i;
+        } else if h > 0 && i >= self.repos_scroll + h {
+            self.repos_scroll = i + 1 - h;
+        }
+        if self.repos[i].log.is_none() || self.repos[i].log_stale {
+            self.request_log(i);
+        }
+        self.repos[i].last_status = None;
+        self.request_status(i);
+        self.dirty = true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Derived view data
+    // -----------------------------------------------------------------------
+
+    pub fn scm_rows(&self) -> Vec<ScmRow> {
+        let mut rows = vec![];
+        let Some(r) = self.repo() else { return rows };
+        let Some(st) = &r.status else { return rows };
+        for (gi, g) in [Group::Merge, Group::Staged, Group::Changes].into_iter().enumerate() {
+            let files = st.group(g);
+            if files.is_empty() {
+                continue;
+            }
+            rows.push(ScmRow::Header(g));
+            if !r.scm.collapsed[gi] {
+                rows.extend((0..files.len()).map(|k| ScmRow::File(g, k)));
+            }
+        }
+        rows
+    }
+
+    pub fn scm_entry(&self, row: ScmRow) -> Option<(Group, FileEntry)> {
+        match row {
+            ScmRow::File(g, k) => self.repo()?.status.as_ref()?.group(g).get(k).cloned().map(|e| (g, e)),
+            _ => None,
+        }
+    }
+
+    fn clamp_scm(&mut self) {
+        let n = self.scm_rows().len();
+        if let Some(r) = self.repo_mut() {
+            r.scm.sel = r.scm.sel.min(n.saturating_sub(1));
+        }
+    }
+
+    pub fn detail_height(&self) -> usize {
+        let Some(r) = self.repo() else { return 0 };
+        match &r.view.details {
+            None => 3,
+            Some(d) => {
+                let left = 7 + d.body.lines().count();
+                let right = d.files.len() + 1;
+                left.max(right).clamp(6, 20) + 2
+            }
+        }
+    }
+
+    pub fn drows(&self) -> Vec<DRow> {
+        let Some(r) = self.repo() else { return vec![] };
+        let mut v = Vec::with_capacity(r.nodes.len() + 20);
+        let dh = self.detail_height();
+        for (i, n) in r.nodes.iter().enumerate() {
+            v.push(DRow::Node(i));
+            if r.view.expanded.as_deref() == Some(&n.id) {
+                v.extend((0..dh).map(DRow::Detail));
+            }
+            if !self.graph_compact && r.layout.rows.get(i).map(|l| !l.trans.is_empty()).unwrap_or(false) {
+                v.push(DRow::Trans(i));
+            }
+        }
+        if r.log.as_ref().map(|l| l.more).unwrap_or(false) {
+            v.push(DRow::LoadMore);
+        }
+        v
+    }
+
+    fn ensure_graph_visible(&mut self) {
+        let h = self.areas.graph_list.height as usize;
+        if h == 0 {
+            return;
+        }
+        let rows = self.drows();
+        let dh = self.detail_height();
+        let extra = if self.graph_compact { 0 } else { 1 };
+        let Some(r) = self.repo_mut() else { return };
+        let sel = r.view.sel;
+        let Some(pos) = rows.iter().position(|d| *d == DRow::Node(sel)) else { return };
+        let expanded = r.nodes.get(sel).map(|n| Some(&n.id) == r.view.expanded.as_ref()).unwrap_or(false);
+        let end = if expanded { pos + dh } else { pos } + extra;
+        if end >= r.view.scroll + h {
+            r.view.scroll = (end + 1).saturating_sub(h);
+        }
+        if pos < r.view.scroll {
+            r.view.scroll = pos;
+        }
+        let max = rows.len().saturating_sub(h);
+        r.view.scroll = r.view.scroll.min(max.max(0));
+    }
+
+    fn ensure_scm_visible(&mut self) {
+        let h = self.areas.scm_list.height as usize;
+        if let Some(r) = self.repo_mut() {
+            if h > 0 {
+                if r.scm.sel >= r.scm.scroll + h {
+                    r.scm.scroll = r.scm.sel + 1 - h;
+                }
+                if r.scm.sel < r.scm.scroll {
+                    r.scm.scroll = r.scm.sel;
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Graph interactions
+    // -----------------------------------------------------------------------
+
+    /// Load the next page of commits when the view reaches the end (git-graph style).
+    fn maybe_load_more(&mut self, near_end: bool) {
+        let i = self.active;
+        let Some(r) = self.repos.get_mut(i) else { return };
+        if near_end && !r.log_pending && r.log.as_ref().map(|l| l.more).unwrap_or(false) {
+            r.view.max += PAGE;
+            self.request_log(i);
+        }
+    }
+
+    pub fn graph_select(&mut self, sel: usize) {
+        let Some(r) = self.repo_mut() else { return };
+        if r.nodes.is_empty() {
+            return;
+        }
+        let near_end = sel + 1 >= r.nodes.len();
+        if near_end {
+            self.maybe_load_more(true);
+        }
+        let Some(r) = self.repo_mut() else { return };
+        let sel = sel.min(r.nodes.len() - 1);
+        r.view.sel = sel;
+        r.view.sel_id = Some(r.nodes[sel].id.clone());
+        // Like git-graph: with details open, keyboard navigation moves them along.
+        if r.view.expanded.is_some() && r.view.expanded.as_deref() != Some(&r.nodes[sel].id) {
+            self.toggle_expand(sel);
+            return;
+        }
+        self.ensure_graph_visible();
+    }
+
+    pub fn toggle_expand(&mut self, sel: usize) {
+        let i = self.active;
+        let Some(r) = self.repos.get_mut(i) else { return };
+        let Some(node) = r.nodes.get(sel).cloned() else { return };
+        r.view.sel = sel;
+        r.view.sel_id = Some(node.id.clone());
+        if r.view.expanded.as_deref() == Some(&node.id) {
+            r.view.expanded = None;
+            r.view.details = None;
+        } else {
+            r.view.expanded = Some(node.id.clone());
+            self.request_details(i, &node);
+        }
+        self.ensure_graph_visible();
+    }
+
+    pub fn open_detail_file(&mut self, k: usize) {
+        let i = self.active;
+        let Some(r) = self.repos.get_mut(i) else { return };
+        let Some(d) = &r.view.details else { return };
+        let Some(f) = d.files.get(k).cloned() else { return };
+        r.view.detail_sel = Some(k);
+        self.bottom = Bottom::Changes;
+        let Some(r) = self.repos.get_mut(i) else { return };
+        let Some(d) = &r.view.details else { return };
+        let target = if d.id == UNCOMMITTED {
+            DiffTarget::Uncommitted { path: f.path.clone(), untracked: f.code == 'U' }
+        } else {
+            DiffTarget::Revs { base: d.base.clone(), rev: d.id.clone(), path: f.path.clone(), orig: f.orig.clone() }
+        };
+        let title = if d.id == UNCOMMITTED { format!("{} (Uncommitted)", f.path) } else { format!("{} ({})", f.path, short(&d.id)) };
+        self.open_diff(i, target, title);
+    }
+
+    fn move_detail_sel(&mut self, d: i32) {
+        let Some(r) = self.repo() else { return };
+        let Some(det) = &r.view.details else { return };
+        if det.files.is_empty() {
+            return;
+        }
+        let n = det.files.len() as i32;
+        let cur = r.view.detail_sel.map(|s| s as i32).unwrap_or(-1);
+        let next = (cur + d).clamp(0, n - 1) as usize;
+        self.open_detail_file(next);
+        // keep the file visible in the details pane
+        let dh = self.detail_height().saturating_sub(3);
+        if let Some(r) = self.repo_mut() {
+            if next >= r.view.detail_scroll + dh {
+                r.view.detail_scroll = next + 1 - dh;
+            }
+            if next < r.view.detail_scroll {
+                r.view.detail_scroll = next;
+            }
+        }
+    }
+
+    fn find_update(&mut self, from_next: bool, dir: i32) {
+        let Some(r) = self.repo_mut() else { return };
+        let q = r.view.find.as_ref().map(|f| f.text()).unwrap_or_else(|| r.view.find_query.clone()).to_lowercase();
+        r.view.find_query = q.clone();
+        if q.is_empty() || r.nodes.is_empty() {
+            return;
+        }
+        let n = r.nodes.len();
+        let start = r.view.sel;
+        for step in 0..n {
+            let k = if from_next { step + 1 } else { step };
+            let idx = (start as i64 + dir as i64 * k as i64).rem_euclid(n as i64) as usize;
+            if node_matches(&r.nodes[idx], &q) {
+                self.graph_select(idx);
+                return;
+            }
+        }
+        self.toast("No matches", true);
+    }
+
+    // -----------------------------------------------------------------------
+    // SCM actions
+    // -----------------------------------------------------------------------
+
+    fn stage(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut args = a(&["add", "-A", "--"]);
+        args.extend(paths);
+        self.op_active("Stage", args);
+    }
+
+    fn unstage(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let unborn = self.repo().and_then(|r| r.status.as_ref()).map(|s| s.head_oid.is_none()).unwrap_or(false);
+        let mut args = if unborn { a(&["rm", "--cached", "-r", "-q", "--"]) } else { a(&["reset", "-q", "--"]) };
+        args.extend(paths);
+        self.op_active("Unstage", args);
+    }
+
+    fn discard(&mut self, entries: Vec<FileEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let (untracked, tracked): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.code == 'U');
+        let what = if untracked.len() + tracked.len() == 1 {
+            let e = untracked.first().or(tracked.first()).unwrap();
+            if e.code == 'U' { format!("Are you sure you want to DELETE '{}'?\nThis is IRREVERSIBLE! This file will be FOREVER LOST.", e.path) } else { format!("Are you sure you want to discard changes in '{}'?", e.path) }
+        } else {
+            format!("Are you sure you want to discard ALL changes in {} files?\nThis is IRREVERSIBLE!", untracked.len() + tracked.len())
+        };
+        let d = Dialog::new("Discard Changes", what).danger().ok("Discard", move |app, _| {
+            let mut steps = vec![];
+            if !tracked.is_empty() {
+                let mut s = a(&["checkout", "-q", "--"]);
+                s.extend(tracked.into_iter().map(|e| e.path));
+                steps.push(s);
+            }
+            if !untracked.is_empty() {
+                let mut s = a(&["clean", "-f", "-q", "--"]);
+                s.extend(untracked.into_iter().map(|e| e.path));
+                steps.push(s);
+            }
+            app.op_steps("Discard", steps);
+        });
+        self.dialog = Some(d);
+    }
+
+    pub fn scm_button(&mut self, row: ScmRow, btn: ScmBtn) {
+        let Some(st) = self.repo().and_then(|r| r.status.clone()) else { return };
+        match row {
+            ScmRow::Header(g) => {
+                let files = st.group(g).clone();
+                let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+                match btn {
+                    ScmBtn::Stage => self.stage(paths),
+                    ScmBtn::Unstage => self.unstage(paths),
+                    ScmBtn::Discard => self.discard(files),
+                }
+            }
+            ScmRow::File(g, k) => {
+                let Some(f) = st.group(g).get(k).cloned() else { return };
+                match btn {
+                    ScmBtn::Stage => self.stage(vec![f.path]),
+                    ScmBtn::Unstage => self.unstage(vec![f.path]),
+                    ScmBtn::Discard => self.discard(vec![f]),
+                }
+            }
+        }
+    }
+
+    pub fn open_scm_diff(&mut self, row: ScmRow) {
+        let Some((g, f)) = self.scm_entry(row) else { return };
+        self.bottom = Bottom::Changes;
+        let staged = g == Group::Staged;
+        let title = format!("{} ({})", f.path, if staged { "Index" } else if f.code == 'U' { "Untracked" } else { "Working Tree" });
+        self.open_diff(self.active, DiffTarget::Working { path: f.path, staged, untracked: f.code == 'U' }, title);
+    }
+
+    fn scm_select(&mut self, sel: usize) {
+        let rows = self.scm_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let sel = sel.min(rows.len() - 1);
+        if let Some(r) = self.repo_mut() {
+            r.scm.sel = sel;
+        }
+        self.ensure_scm_visible();
+        if matches!(rows[sel], ScmRow::File(..)) {
+            self.open_scm_diff(rows[sel]);
+        }
+    }
+
+    pub fn commit(&mut self, amend: bool, then: Option<&'static str>) {
+        let i = self.active;
+        let Some(r) = self.repos.get(i) else { return };
+        let Some(st) = r.status.clone() else { return };
+        let msg = r.scm.msg.text().trim().to_string();
+        if !st.conflicts.is_empty() {
+            self.dialog = Some(Dialog::info("Commit", "Resolve all merge conflicts (and stage the files) before committing."));
+            return;
+        }
+        if msg.is_empty() && !amend {
+            self.editing = Editing::Message;
+            self.focus = Pane::Scm;
+            self.toast("Please provide a commit message", true);
+            return;
+        }
+        let build = move |stage_all: bool| {
+            let mut steps: Vec<(Vec<String>, Option<String>)> = vec![];
+            if stage_all {
+                steps.push((a(&["add", "-A"]), None));
+            }
+            let mut c = a(&["commit"]);
+            if amend {
+                c.push("--amend".into());
+            }
+            if msg.is_empty() {
+                c.push("--no-edit".into());
+                steps.push((c, None));
+            } else {
+                c.extend(a(&["-F", "-"]));
+                steps.push((c, Some(msg.clone())));
+            }
+            match then {
+                Some("push") => steps.push((a(&["push"]), None)),
+                Some("sync") => {
+                    steps.push((a(&["pull"]), None));
+                    steps.push((a(&["push"]), None));
+                }
+                _ => {}
+            }
+            steps
+        };
+        let label = if amend { "Commit (Amend)" } else { "Commit" };
+        if st.staged.is_empty() && !amend && st.state.is_none() {
+            if st.unstaged.is_empty() {
+                self.toast("There are no changes to commit", true);
+                return;
+            }
+            let d = Dialog::new("Commit", "There are no staged changes to commit.\n\nWould you like to stage all your changes and commit them directly?").ok("Yes", move |app, _| {
+                app.editing = Editing::None;
+                app.op(i, label, build(true), After::ClearMessage);
+            });
+            self.dialog = Some(d);
+            return;
+        }
+        self.op(i, label, build(false), After::ClearMessage);
+        self.editing = Editing::None;
+    }
+
+    pub fn primary_button(&self) -> (String, &'static str) {
+        let Some(r) = self.repo() else { return ("✓ Commit".into(), "commit") };
+        let Some(st) = &r.status else { return ("✓ Commit".into(), "commit") };
+        if st.is_dirty() || st.state.is_some() || !r.scm.msg.is_empty() {
+            let b = st.branch.clone().map(|b| format!(" on '{b}'")).unwrap_or_default();
+            let _ = b;
+            return ("✓ Commit".into(), "commit");
+        }
+        if st.branch.is_some() && st.upstream.is_none() && !r.remotes().is_empty() {
+            return ("☁ Publish Branch".into(), "publish");
+        }
+        if st.ahead > 0 || st.behind > 0 {
+            return (format!("⟳ Sync Changes {}↓ {}↑", st.behind, st.ahead), "sync");
+        }
+        ("✓ Commit".into(), "commit")
+    }
+
+    pub fn press_primary(&mut self) {
+        match self.primary_button().1 {
+            "publish" => self.push(self.active),
+            "sync" => self.sync(self.active),
+            _ => self.commit(false, None),
+        }
+    }
+
+    pub fn fetch(&mut self, i: usize) {
+        self.op(i, "Fetch", vec![(a(&["fetch", "--all", "--prune"]), None)], After::Nothing);
+    }
+    pub fn pull(&mut self, i: usize) {
+        self.op(i, "Pull", vec![(a(&["pull"]), None)], After::Nothing);
+    }
+    pub fn sync(&mut self, i: usize) {
+        self.op(i, "Sync", vec![(a(&["pull"]), None), (a(&["push"]), None)], After::Nothing);
+    }
+    pub fn push(&mut self, i: usize) {
+        let Some(r) = self.repos.get(i) else { return };
+        let st = r.status.clone().unwrap_or_default();
+        match (&st.branch, &st.upstream) {
+            (Some(b), None) => {
+                let remotes = r.remotes();
+                if remotes.is_empty() {
+                    self.dialog = Some(Dialog::info("Publish Branch", "This repository has no remotes configured."));
+                    return;
+                }
+                let b = b.clone();
+                if remotes.len() == 1 {
+                    let rem = remotes[0].clone();
+                    self.op(i, "Publish Branch", vec![(a(&["push", "-u", &rem, &b]), None)], After::Nothing);
+                } else {
+                    let opts: Vec<&str> = remotes.iter().map(|s| s.as_str()).collect();
+                    let d = Dialog::new("Publish Branch", format!("Select a remote to publish the branch '{b}' to:")).select("Remote", &opts, 0).ok("Publish", move |app, d| {
+                        let rem = remotes[d.selected(0)].clone();
+                        app.op(i, "Publish Branch", vec![(a(&["push", "-u", &rem, &b]), None)], After::Nothing);
+                    });
+                    self.dialog = Some(d);
+                }
+            }
+            _ => self.op(i, "Push", vec![(a(&["push"]), None)], After::Nothing),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Menus
+    // -----------------------------------------------------------------------
+
+    fn copy(&mut self, text: String) {
+        crate::copy_to_clipboard(&text);
+        self.toast(format!("Copied: {}", text.chars().take(40).collect::<String>()), false);
+    }
+
+    pub fn repo_menu(&mut self, i: usize, x: u16, y: u16) {
+        let path = self.repos[i].path.to_string_lossy().into_owned();
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+        let id = self.repos[i].id;
+        let dir = self.repos[i].path.clone();
+        let items = vec![
+            item("Fetch", move |app| app.fetch(i)),
+            item("Pull", move |app| app.pull(i)),
+            item("Push", move |app| app.push(i)),
+            item("Sync", move |app| app.sync(i)),
+            MenuItem::sep(),
+            item("Open Terminal Here", move |app| app.foreground = Some(Foreground { dir, program: shell, args: vec![], pause: false, repo: id })),
+            item("Copy Path", move |app| app.copy(path)),
+            MenuItem::sep(),
+            item("Close Repository", move |app| app.close_repo(i)),
+        ];
+        self.menu = Some(Menu::new(x, y, items).titled(self.repos[i].name.clone()));
+    }
+
+    fn close_repo(&mut self, i: usize) {
+        if i >= self.repos.len() {
+            return;
+        }
+        self.repos.remove(i);
+        if self.active >= self.repos.len() {
+            self.active = self.repos.len().saturating_sub(1);
+        } else if self.active > i {
+            self.active -= 1;
+        }
+        if !self.repos.is_empty() {
+            self.set_active(self.active);
+        }
+    }
+
+    pub fn add_repo_dialog(&mut self) {
+        let root = self.root.to_string_lossy().into_owned();
+        let d = Dialog::new("Add Repository", "Path of a Git repository, or of a folder to scan for repositories:").text("Path", &format!("{root}/"), "").ok("Add", |app, d| {
+            let p = PathBuf::from(shellexpand(&d.get_text(0)));
+            let mut found = vec![];
+            git::discover(&p, 3, &mut found);
+            if found.is_empty() {
+                app.toast(format!("No repositories found in {}", p.display()), true);
+                return;
+            }
+            let mut last = None;
+            for f in found {
+                last = app.add_repo(f);
+                if let Some(i) = last {
+                    app.request_status(i);
+                }
+            }
+            if let Some(i) = last {
+                app.set_active(i);
+            }
+        });
+        self.dialog = Some(d);
+    }
+
+    pub fn commit_dropdown(&mut self, x: u16, y: u16) {
+        let i = self.active;
+        let has_head = self.repo().and_then(|r| r.status.as_ref()).and_then(|s| s.head_oid.clone()).is_some();
+        let mut items = vec![
+            item("Commit", |app| app.commit(false, None)),
+            item("Commit (Amend)", |app| app.commit(true, None)),
+            item("Commit & Push", |app| app.commit(false, Some("push"))),
+            item("Commit & Sync", |app| app.commit(false, Some("sync"))),
+            MenuItem::sep(),
+        ];
+        if has_head {
+            items.push(item("Undo Last Commit", move |app| {
+                let d = Dialog::new("Undo Last Commit", "Undo the last commit? Its changes will be kept as staged changes.").ok("Undo", move |app, _| app.op(i, "Undo Last Commit", vec![(a(&["reset", "--soft", "HEAD~1"]), None)], After::Nothing));
+                app.dialog = Some(d);
+            }));
+        }
+        items.extend([
+            MenuItem::sep(),
+            item("Stage All Changes", |app| app.scm_group_action(Group::Changes, ScmBtn::Stage)),
+            item("Unstage All Changes", |app| app.scm_group_action(Group::Staged, ScmBtn::Unstage)),
+            item("Discard All Changes", |app| app.scm_group_action(Group::Changes, ScmBtn::Discard)),
+            MenuItem::sep(),
+            item("Stash…", |app| app.dlg_stash()),
+            item("Pop Latest Stash", move |app| app.op(i, "Pop Stash", vec![(a(&["stash", "pop"]), None)], After::Nothing)),
+            MenuItem::sep(),
+            item("Pull", move |app| app.pull(i)),
+            item("Push", move |app| app.push(i)),
+            item("Fetch", move |app| app.fetch(i)),
+        ]);
+        self.menu = Some(Menu::new(x, y, items));
+    }
+
+    fn scm_group_action(&mut self, g: Group, b: ScmBtn) {
+        if let Some(st) = self.repo().and_then(|r| r.status.as_ref()) {
+            if !st.group(g).is_empty() {
+                self.scm_button(ScmRow::Header(g), b);
+            }
+        }
+    }
+
+    pub fn scm_menu(&mut self, row: ScmRow, x: u16, y: u16) {
+        match row {
+            ScmRow::Header(g) => {
+                let mut items = vec![];
+                match g {
+                    Group::Staged => items.push(item("Unstage All Changes", move |app| app.scm_button(row, ScmBtn::Unstage))),
+                    _ => {
+                        items.push(item("Stage All Changes", move |app| app.scm_button(row, ScmBtn::Stage)));
+                        if g == Group::Changes {
+                            items.push(item("Discard All Changes", move |app| app.scm_button(row, ScmBtn::Discard)));
+                        }
+                    }
+                }
+                self.menu = Some(Menu::new(x, y, items));
+            }
+            ScmRow::File(g, _) => {
+                let Some((_, f)) = self.scm_entry(row) else { return };
+                let path = f.path.clone();
+                let abs = self.repo().map(|r| r.path.join(&f.path)).unwrap_or_default();
+                let (dir, id) = self.repo().map(|r| (r.path.clone(), r.id)).unwrap_or_default();
+                let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
+                let mut items = vec![
+                    item("Open Changes", move |app| app.open_scm_diff(row)),
+                    item("Open File", move |app| {
+                        app.foreground = Some(Foreground { dir, program: editor, args: vec![abs.to_string_lossy().into_owned()], pause: false, repo: id })
+                    }),
+                    MenuItem::sep(),
+                ];
+                match g {
+                    Group::Staged => items.push(item("Unstage Changes", move |app| app.scm_button(row, ScmBtn::Unstage))),
+                    Group::Merge => items.push(item("Stage Changes (Mark Resolved)", move |app| app.scm_button(row, ScmBtn::Stage))),
+                    Group::Changes => {
+                        items.push(item("Stage Changes", move |app| app.scm_button(row, ScmBtn::Stage)));
+                        items.push(item("Discard Changes", move |app| app.scm_button(row, ScmBtn::Discard)));
+                    }
+                }
+                if f.code == 'U' {
+                    let p = path.clone();
+                    items.push(item("Add to .gitignore", move |app| app.add_to_gitignore(&p)));
+                }
+                items.push(MenuItem::sep());
+                items.push(item("Copy Path", move |app| app.copy(path)));
+                self.menu = Some(Menu::new(x, y, items));
+            }
+        }
+    }
+
+    fn add_to_gitignore(&mut self, path: &str) {
+        let Some(r) = self.repo() else { return };
+        let gi = r.path.join(".gitignore");
+        let mut s = std::fs::read_to_string(&gi).unwrap_or_default();
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str(&format!("/{path}\n"));
+        match std::fs::write(&gi, s) {
+            Ok(_) => self.toast(format!("Added '{path}' to .gitignore"), false),
+            Err(e) => self.toast(format!("Failed: {e}"), true),
+        }
+        let i = self.active;
+        self.repos[i].last_status = None;
+    }
+
+    pub fn graph_menu(&mut self, ni: usize, x: u16, y: u16) {
+        let Some(r) = self.repo() else { return };
+        let Some(node) = r.nodes.get(ni).cloned() else { return };
+        let items = match &node.kind {
+            NodeKind::Uncommitted => vec![
+                item("Stash uncommitted changes…", |app| app.dlg_stash()),
+                item("Reset uncommitted changes…", |app| {
+                    let d = Dialog::new("Reset Uncommitted Changes", "Are you sure you want to reset the uncommitted changes to HEAD?")
+                        .select("Mode", &["Mixed - Keep working tree, but reset index", "Hard - Discard all changes"], 0)
+                        .danger()
+                        .ok("Yes, reset", |app, d| {
+                            let mode = if d.selected(0) == 0 { "--mixed" } else { "--hard" };
+                            app.op_active("Reset", a(&["reset", mode, "HEAD"]));
+                        });
+                    app.dialog = Some(d);
+                }),
+                item("Clean untracked files…", |app| {
+                    let d = Dialog::new("Clean Untracked Files", "Are you sure you want to clean all untracked files?").check("Clean untracked directories", false).danger().ok("Yes, clean", |app, d| {
+                        app.op_active("Clean", if d.checked(0) { a(&["clean", "-f", "-d"]) } else { a(&["clean", "-f"]) });
+                    });
+                    app.dialog = Some(d);
+                }),
+                MenuItem::sep(),
+                item("Stage All Changes", |app| app.scm_group_action(Group::Changes, ScmBtn::Stage)),
+                item("Unstage All Changes", |app| app.scm_group_action(Group::Staged, ScmBtn::Unstage)),
+                item("Open Source Control", |app| {
+                    app.focus = Pane::Scm;
+                    app.editing = Editing::Message;
+                }),
+            ],
+            NodeKind::Stash { selector } => {
+                let (s1, s2, s3, s4, s5) = (selector.clone(), selector.clone(), selector.clone(), selector.clone(), selector.clone());
+                let hash = node.id.clone();
+                vec![
+                    item("Apply Stash…", move |app| app.dlg_stash_apply(s1, false)),
+                    item("Create Branch from Stash…", move |app| {
+                        let d = Dialog::new("Create Branch from Stash", format!("Create a branch from stash '{s2}':")).text("Name", "", "branch-name").ok("Create Branch", move |app, d| {
+                            let n = d.get_text(0);
+                            app.op_active("Stash Branch", a(&["stash", "branch", &n, &s2]));
+                        });
+                        app.dialog = Some(d);
+                    }),
+                    item("Pop Stash…", move |app| app.dlg_stash_apply(s3, true)),
+                    item("Drop Stash…", move |app| {
+                        let d = Dialog::new("Drop Stash", format!("Are you sure you want to drop the stash '{s4}'?")).danger().ok("Yes, drop", move |app, _| app.op_active("Drop Stash", a(&["stash", "drop", &s4])));
+                        app.dialog = Some(d);
+                    }),
+                    MenuItem::sep(),
+                    item("Copy Stash Name to Clipboard", move |app| app.copy(s5)),
+                    item("Copy Stash Hash to Clipboard", move |app| app.copy(hash)),
+                ]
+            }
+            NodeKind::Commit => self.commit_items(&node),
+        };
+        let title = match &node.kind {
+            NodeKind::Commit => format!("Commit {}", short(&node.id)),
+            NodeKind::Stash { selector } => selector.clone(),
+            NodeKind::Uncommitted => "Uncommitted Changes".into(),
+        };
+        self.menu = Some(Menu::new(x, y, items).titled(title));
+    }
+
+    fn commit_items(&self, node: &Node) -> Vec<MenuItem> {
+        let id = node.id.clone();
+        let subject = node.subject.clone();
+        let merge = node.parents.len() > 1;
+        let parents = node.parents.clone();
+        let (i1, i2, i3, i4, i5, i6, i7, i8, i9) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+        let p2 = parents.clone();
+        vec![
+            item("Add Tag…", move |app| app.dlg_add_tag(i1)),
+            item("Create Branch…", move |app| app.dlg_create_branch(i2)),
+            MenuItem::sep(),
+            item("Checkout…", move |app| {
+                let d = Dialog::new("Checkout Commit", format!("Are you sure you want to checkout commit '{}'? This will result in a 'detached HEAD' state.", short(&i3))).ok("Yes, checkout", move |app, _| app.op_active("Checkout", a(&["checkout", &i3])));
+                app.dialog = Some(d);
+            }),
+            item("Cherry Pick…", move |app| {
+                let mut d = Dialog::new("Cherry Pick", format!("Are you sure you want to cherry pick commit '{}'?", short(&i4)));
+                if merge {
+                    let opts: Vec<String> = parents.iter().enumerate().map(|(k, p)| format!("{}: {}", k + 1, short(p))).collect();
+                    let o: Vec<&str> = opts.iter().map(|s| s.as_str()).collect();
+                    d = d.select("Parent (mainline)", &o, 0);
+                }
+                let off = if merge { 1 } else { 0 };
+                d = d.check("Record Origin (-x)", false).check("No Commit", false).ok("Yes, cherry pick", move |app, d| {
+                    let mut args = a(&["cherry-pick"]);
+                    if merge {
+                        args.extend(["-m".into(), (d.selected(0) + 1).to_string()]);
+                    }
+                    if d.checked(off) {
+                        args.push("-x".into());
+                    }
+                    if d.checked(off + 1) {
+                        args.push("--no-commit".into());
+                    }
+                    args.push(i4.clone());
+                    app.op_active("Cherry Pick", args);
+                });
+                app.dialog = Some(d);
+            }),
+            item("Revert…", move |app| {
+                let mut d = Dialog::new("Revert", format!("Are you sure you want to revert commit '{}'?", short(&i5)));
+                if merge {
+                    let opts: Vec<String> = p2.iter().enumerate().map(|(k, p)| format!("{}: {}", k + 1, short(p))).collect();
+                    let o: Vec<&str> = opts.iter().map(|s| s.as_str()).collect();
+                    d = d.select("Parent (mainline)", &o, 0);
+                }
+                d = d.ok("Yes, revert", move |app, d| {
+                    let mut args = a(&["revert", "--no-edit"]);
+                    if merge {
+                        args.extend(["-m".into(), (d.selected(0) + 1).to_string()]);
+                    }
+                    args.push(i5.clone());
+                    app.op_active("Revert", args);
+                });
+                app.dialog = Some(d);
+            }),
+            MenuItem::sep(),
+            item("Merge into current branch…", move |app| app.dlg_merge(i6, "commit")),
+            item("Rebase current branch on this Commit…", move |app| app.dlg_rebase(i7, "commit")),
+            item("Reset current branch to this Commit…", move |app| app.dlg_reset(i8)),
+            MenuItem::sep(),
+            item("Copy Commit Hash to Clipboard", move |app| app.copy(i9)),
+            item("Copy Commit Subject to Clipboard", move |app| app.copy(subject)),
+        ]
+    }
+
+    pub fn ref_menu(&mut self, ni: usize, ri: usize, x: u16, y: u16) {
+        let Some(r) = self.repo() else { return };
+        let Some(node) = r.nodes.get(ni) else { return };
+        let Some(rf) = node.refs.get(ri).cloned() else { return };
+        let cur = r.current_branch();
+        let commit = node.id.clone();
+        let name = rf.name.clone();
+        let items = match &rf.kind {
+            RefKind::Local => {
+                let is_cur = cur.as_deref() == Some(&name);
+                let upstream = r.log.as_ref().and_then(|l| l.upstreams.get(&name).cloned());
+                let (n1, n2, n3, n4, n5, n6, n7) = (name.clone(), name.clone(), name.clone(), name.clone(), name.clone(), name.clone(), name.clone());
+                let mut v = vec![];
+                if !is_cur {
+                    v.push(item("Checkout Branch", move |app| app.op_active("Checkout", a(&["checkout", &n1]))));
+                }
+                v.push(item("Rename Branch…", move |app| {
+                    let d = Dialog::new("Rename Branch", format!("Enter the new name for branch '{n2}':")).text("Name", &n2, "").ok("Rename Branch", move |app, d| {
+                        let new = d.get_text(0);
+                        app.op_active("Rename Branch", a(&["branch", "-m", &n2, &new]));
+                    });
+                    app.dialog = Some(d);
+                }));
+                if !is_cur {
+                    v.push(item("Delete Branch…", move |app| {
+                        let mut d = Dialog::new("Delete Branch", format!("Are you sure you want to delete the branch '{n3}'?")).check("Force Delete", false);
+                        let up = upstream.clone();
+                        if let Some(u) = &up {
+                            d = d.check(&format!("Delete this branch on the remote ({u})"), false);
+                        }
+                        d = d.danger().ok("Yes, delete", move |app, d| {
+                            let mut steps = vec![a(&["branch", if d.checked(0) { "-D" } else { "-d" }, &n3])];
+                            if let Some(u) = &up {
+                                if d.checked(1) {
+                                    if let Some((rem, b)) = u.split_once('/') {
+                                        steps.push(a(&["push", rem, "--delete", b]));
+                                    }
+                                }
+                            }
+                            app.op_steps("Delete Branch", steps);
+                        });
+                        app.dialog = Some(d);
+                    }));
+                    v.push(item("Merge into current branch…", move |app| app.dlg_merge(n4, "branch")));
+                    v.push(item("Rebase current branch on Branch…", move |app| app.dlg_rebase(n5, "branch")));
+                }
+                v.push(item("Push Branch…", move |app| app.dlg_push_branch(n6)));
+                v.push(item("Create Branch from here…", move |app| app.dlg_create_branch(commit)));
+                v.push(MenuItem::sep());
+                v.push(item("Copy Branch Name to Clipboard", move |app| app.copy(n7)));
+                v
+            }
+            RefKind::Remote { remote } => {
+                let remote = remote.clone();
+                let bname = name.strip_prefix(&format!("{remote}/")).unwrap_or(&name).to_string();
+                let (n1, n3, n4, n5, n6) = (name.clone(), name.clone(), name.clone(), name.clone(), name.clone());
+                let (b1, b2, b3) = (bname.clone(), bname.clone(), bname.clone());
+                let (r1, r2) = (remote.clone(), remote.clone());
+                vec![
+                    item("Checkout Branch…", move |app| app.dlg_checkout_remote(n1, b1)),
+                    item("Delete Remote Branch…", move |app| {
+                        let d = Dialog::new("Delete Remote Branch", format!("Are you sure you want to delete the remote branch '{r1}/{b2}'?")).danger().ok("Yes, delete", move |app, _| {
+                            app.op_active("Delete Remote Branch", a(&["push", &r1, "--delete", &b2]));
+                        });
+                        app.dialog = Some(d);
+                    }),
+                    item("Merge into current branch…", move |app| app.dlg_merge(n3, "remote branch")),
+                    item("Rebase current branch on Branch…", move |app| app.dlg_rebase(n4, "remote branch")),
+                    item("Pull into current branch…", move |app| {
+                        let d = Dialog::new("Pull into current branch", format!("Are you sure you want to pull '{n5}' into the current branch?")).check("Create a new commit even if fast-forward is possible", false).ok("Yes, pull", move |app, d| {
+                            let mut args = a(&["pull", &r2, &b3]);
+                            if d.checked(0) {
+                                args.push("--no-ff".into());
+                            }
+                            app.op_active("Pull", args);
+                        });
+                        app.dialog = Some(d);
+                    }),
+                    MenuItem::sep(),
+                    item("Copy Branch Name to Clipboard", move |app| app.copy(n6)),
+                ]
+            }
+            RefKind::Tag => {
+                let (t1, t2, t3) = (name.clone(), name.clone(), name.clone());
+                let remotes = r.remotes();
+                let rem2 = remotes.clone();
+                vec![
+                    item("Delete Tag…", move |app| {
+                        let mut d = Dialog::new("Delete Tag", format!("Are you sure you want to delete the tag '{t1}'?"));
+                        let first = remotes.first().cloned();
+                        if let Some(r) = &first {
+                            d = d.check(&format!("Also delete on remote ({r})"), false);
+                        }
+                        d = d.danger().ok("Yes, delete", move |app, d| {
+                            let mut steps = vec![a(&["tag", "-d", &t1])];
+                            if let Some(r) = &first {
+                                if d.checked(0) {
+                                    steps.push(a(&["push", r, "--delete", &format!("refs/tags/{t1}")]));
+                                }
+                            }
+                            app.op_steps("Delete Tag", steps);
+                        });
+                        app.dialog = Some(d);
+                    }),
+                    item("Push Tag…", move |app| {
+                        if rem2.is_empty() {
+                            app.toast("No remotes configured", true);
+                            return;
+                        }
+                        let opts: Vec<&str> = rem2.iter().map(|s| s.as_str()).collect();
+                        let rems = rem2.clone();
+                        let d = Dialog::new("Push Tag", format!("Push tag '{t2}' to remote:")).select("Remote", &opts, 0).ok("Push Tag", move |app, d| {
+                            let rem = rems[d.selected(0)].clone();
+                            app.op_active("Push Tag", a(&["push", &rem, &t2]));
+                        });
+                        app.dialog = Some(d);
+                    }),
+                    MenuItem::sep(),
+                    item("Copy Tag Name to Clipboard", move |app| app.copy(t3)),
+                ]
+            }
+        };
+        self.menu = Some(Menu::new(x, y, items).titled(name));
+    }
+
+    pub fn branches_menu(&mut self, x: u16, y: u16) {
+        let Some(r) = self.repo() else { return };
+        let Some(log) = &r.log else { return };
+        let cur = r.view.branch_filter.clone();
+        let mut items = vec![MenuItem { checked: Some(cur.is_none()), ..item("Show All", |app| app.set_branch_filter(None)) }, MenuItem::sep()];
+        let mut names = log.local_branches.clone();
+        if r.view.show_remotes {
+            names.extend(log.remote_branches.iter().cloned());
+        }
+        for b in names {
+            let c = cur.as_deref() == Some(&b);
+            let b2 = b.clone();
+            items.push(MenuItem { checked: Some(c), ..item(b, move |app| app.set_branch_filter(Some(b2))) });
+        }
+        self.menu = Some(Menu::new(x, y, items).titled("Branches"));
+    }
+
+    fn set_branch_filter(&mut self, f: Option<String>) {
+        let i = self.active;
+        if let Some(r) = self.repos.get_mut(i) {
+            r.view.branch_filter = f;
+            r.view.expanded = None;
+            r.view.scroll = 0;
+            r.view.max = PAGE;
+            self.request_log(i);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Dialogs (git-graph style)
+    // -----------------------------------------------------------------------
+
+    fn cur_branch_label(&self) -> String {
+        self.repo().and_then(|r| r.current_branch()).unwrap_or_else(|| "HEAD".into())
+    }
+
+    fn dlg_add_tag(&mut self, id: String) {
+        let remotes = self.repo().map(|r| r.remotes()).unwrap_or_default();
+        let mut d = Dialog::new("Add Tag", format!("Add tag to commit {}:", short(&id)))
+            .text("Name", "", "v1.0.0")
+            .select("Type", &["Annotated", "Lightweight"], 0)
+            .text("Message", "", "Optional");
+        let first = remotes.first().cloned();
+        if let Some(r) = &first {
+            d = d.check(&format!("Push to remote ({r})"), false);
+        }
+        self.dialog = Some(d.ok("Add Tag", move |app, d| {
+            let name = d.get_text(0);
+            if name.is_empty() {
+                app.toast("Tag name is required", true);
+                return;
+            }
+            let msg = d.get_text(2);
+            let mut steps = vec![if d.selected(1) == 0 {
+                a(&["tag", "-a", &name, "-m", if msg.is_empty() { &name } else { &msg }, &id])
+            } else {
+                a(&["tag", &name, &id])
+            }];
+            if let Some(r) = &first {
+                if d.checked(3) {
+                    steps.push(a(&["push", r, &name]));
+                }
+            }
+            app.op_steps("Add Tag", steps);
+        }));
+    }
+
+    fn dlg_create_branch(&mut self, id: String) {
+        let d = Dialog::new("Create Branch", format!("Create branch at {}:", short(&id))).text("Name", "", "feature/my-branch").check("Check out", true).ok("Create Branch", move |app, d| {
+            let name = d.get_text(0);
+            if name.is_empty() {
+                app.toast("Branch name is required", true);
+                return;
+            }
+            let args = if d.checked(1) { a(&["checkout", "-b", &name, &id]) } else { a(&["branch", &name, &id]) };
+            app.op_active("Create Branch", args);
+        });
+        self.dialog = Some(d);
+    }
+
+    fn dlg_checkout_remote(&mut self, full: String, bname: String) {
+        let exists = self.repo().and_then(|r| r.log.as_ref()).map(|l| l.local_branches.contains(&bname)).unwrap_or(false);
+        let d = Dialog::new("Checkout Remote Branch", format!("Enter the name of the new branch you would like to create when checking out '{full}':")).text("Name", &bname, "").ok("Checkout Branch", move |app, d| {
+            let name = d.get_text(0);
+            if exists && name == bname {
+                app.op_steps("Checkout", vec![a(&["checkout", &name]), a(&["merge", "--ff-only", &full])]);
+            } else {
+                app.op_active("Checkout", a(&["checkout", "-b", &name, "--track", &full]));
+            }
+        });
+        self.dialog = Some(d);
+    }
+
+    fn dlg_merge(&mut self, target: String, kind: &'static str) {
+        let cur = self.cur_branch_label();
+        let shown = if kind == "commit" { short(&target) } else { target.clone() };
+        let d = Dialog::new("Merge", format!("Are you sure you want to merge {kind} '{shown}' into '{cur}'?"))
+            .check("Create a new commit even if fast-forward is possible", true)
+            .check("Squash Commits", false)
+            .check("No Commit", false)
+            .ok("Yes, merge", move |app, d| {
+                let mut args = a(&["merge"]);
+                if d.checked(1) {
+                    args.push("--squash".into());
+                } else if d.checked(0) {
+                    args.push("--no-ff".into());
+                }
+                if d.checked(2) {
+                    args.push("--no-commit".into());
+                }
+                if !d.checked(1) && !d.checked(2) {
+                    args.push("--no-edit".into());
+                }
+                args.push(target.clone());
+                app.op_active("Merge", args);
+            });
+        self.dialog = Some(d);
+    }
+
+    fn dlg_rebase(&mut self, target: String, kind: &'static str) {
+        let cur = self.cur_branch_label();
+        let shown = if kind == "commit" { short(&target) } else { target.clone() };
+        let d = Dialog::new("Rebase", format!("Are you sure you want to rebase '{cur}' on {kind} '{shown}'?"))
+            .check("Launch Interactive Rebase in the terminal", false)
+            .check("Ignore Date (non-interactive only)", false)
+            .ok("Yes, rebase", move |app, d| {
+                if d.checked(0) {
+                    if let Some(r) = app.repo() {
+                        app.foreground = Some(Foreground { dir: r.path.clone(), program: "git".into(), args: a(&["rebase", "-i", &target]), pause: true, repo: r.id });
+                    }
+                } else {
+                    let mut args = a(&["rebase"]);
+                    if d.checked(1) {
+                        args.push("--ignore-date".into());
+                    }
+                    args.push(target.clone());
+                    app.op_active("Rebase", args);
+                }
+            });
+        self.dialog = Some(d);
+    }
+
+    fn dlg_reset(&mut self, id: String) {
+        let cur = self.cur_branch_label();
+        let d = Dialog::new("Reset", format!("Are you sure you want to reset '{cur}' to commit '{}'?", short(&id)))
+            .select("Mode", &["Soft - Keep all changes, but reset head", "Mixed - Keep working tree, but reset index", "Hard - Discard all changes"], 1)
+            .danger()
+            .ok("Yes, reset", move |app, d| {
+                let m = ["--soft", "--mixed", "--hard"][d.selected(0)];
+                app.op_active("Reset", a(&["reset", m, &id]));
+            });
+        self.dialog = Some(d);
+    }
+
+    fn dlg_push_branch(&mut self, name: String) {
+        let remotes = self.repo().map(|r| r.remotes()).unwrap_or_default();
+        if remotes.is_empty() {
+            self.toast("No remotes configured", true);
+            return;
+        }
+        let opts: Vec<&str> = remotes.iter().map(|s| s.as_str()).collect();
+        let rems = remotes.clone();
+        let d = Dialog::new("Push Branch", format!("Are you sure you want to push the branch '{name}'?"))
+            .select("Remote", &opts, 0)
+            .check("Set Upstream", true)
+            .check("Force Push (with lease)", false)
+            .ok("Yes, push", move |app, d| {
+                let mut args = a(&["push"]);
+                if d.checked(1) {
+                    args.push("-u".into());
+                }
+                if d.checked(2) {
+                    args.push("--force-with-lease".into());
+                }
+                args.push(rems[d.selected(0)].clone());
+                args.push(name.clone());
+                app.op_active("Push Branch", args);
+            });
+        self.dialog = Some(d);
+    }
+
+    pub fn dlg_stash(&mut self) {
+        let d = Dialog::new("Stash Uncommitted Changes", "Are you sure you want to stash the uncommitted changes?").text("Message", "", "Optional").check("Include Untracked", true).ok("Yes, stash", |app, d| {
+            let mut args = a(&["stash", "push"]);
+            if d.checked(1) {
+                args.push("--include-untracked".into());
+            }
+            let m = d.get_text(0);
+            if !m.is_empty() {
+                args.extend(["-m".into(), m]);
+            }
+            app.op_active("Stash", args);
+        });
+        self.dialog = Some(d);
+    }
+
+    fn dlg_stash_apply(&mut self, sel: String, pop: bool) {
+        let verb = if pop { "pop" } else { "apply" };
+        let d = Dialog::new(if pop { "Pop Stash" } else { "Apply Stash" }, format!("Are you sure you want to {verb} the stash '{sel}'?")).check("Reinstate Index", false).ok(if pop { "Yes, pop" } else { "Yes, apply" }, move |app, d| {
+            let mut args = a(&["stash", verb]);
+            if d.checked(0) {
+                args.push("--index".into());
+            }
+            args.push(sel.clone());
+            app.op_active(if pop { "Pop Stash" } else { "Apply Stash" }, args);
+        });
+        self.dialog = Some(d);
+    }
+
+    pub fn state_action(&mut self, b: StateBtn) {
+        let Some(st) = self.repo().and_then(|r| r.status.as_ref()).and_then(|s| s.state) else { return };
+        let cmd = st.command();
+        match b {
+            StateBtn::Abort => {
+                let d = Dialog::new(format!("Abort {}", st.label()), format!("Are you sure you want to abort the {cmd}?")).danger().ok("Yes, abort", move |app, _| {
+                    app.op_active("Abort", a(&[cmd, "--abort"]));
+                });
+                self.dialog = Some(d);
+            }
+            StateBtn::Continue => {
+                if st == RepoState::Merging {
+                    self.commit(false, None);
+                } else {
+                    let i = self.active;
+                    self.op(i, "Continue", vec![(a(&["-c", "core.editor=true", cmd, "--continue"]), None)], After::ClearMessage);
+                }
+            }
+            StateBtn::Skip => self.op_active("Skip", a(&[cmd, "--skip"])),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Input: keyboard
+    // -----------------------------------------------------------------------
+
+    pub fn on_event(&mut self, ev: Event) {
+        self.dirty = true;
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            Event::Mouse(m) => self.on_mouse(m),
+            Event::Paste(s) => self.on_paste(&s),
+            Event::Resize(..) => {}
+            _ => self.dirty = false,
+        }
+    }
+
+    fn on_paste(&mut self, s: &str) {
+        if let Some(d) = &mut self.dialog {
+            if let Some(Field::Text { edit, .. }) = d.fields.get_mut(d.focus) {
+                edit.insert_str(s);
+            }
+            return;
+        }
+        match self.editing {
+            Editing::Message => {
+                if let Some(r) = self.repo_mut() {
+                    r.scm.msg.insert_str(s);
+                }
+            }
+            Editing::Find => {
+                if let Some(f) = self.repo_mut().and_then(|r| r.view.find.as_mut()) {
+                    f.insert_str(s);
+                }
+                self.find_update(false, 1);
+            }
+            Editing::None => {}
+        }
+    }
+
+    fn on_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+
+        if self.dialog.is_some() {
+            return self.dialog_key(k);
+        }
+        if self.menu.is_some() {
+            return self.menu_key(k);
+        }
+        if self.help {
+            self.help = false;
+            return;
+        }
+        if ctrl && k.code == KeyCode::Char('c') {
+            if self.editing == Editing::Message {
+                self.editing = Editing::None;
+                return;
+            }
+            self.should_quit = true;
+            return;
+        }
+        if self.mode == Mode::Resize {
+            return self.resize_key(k);
+        }
+        // zellij-style global bindings (work even while typing)
+        if alt {
+            match k.code {
+                KeyCode::Char('h') | KeyCode::Left => return self.focus_dir('h'),
+                KeyCode::Char('l') | KeyCode::Right => return self.focus_dir('l'),
+                KeyCode::Char('j') | KeyCode::Down => return self.focus_dir('j'),
+                KeyCode::Char('k') | KeyCode::Up => return self.focus_dir('k'),
+                KeyCode::Char('=') | KeyCode::Char('+') => return self.grow(0.03),
+                KeyCode::Char('-') => return self.grow(-0.03),
+                KeyCode::Char('f') => return self.toggle_max(),
+                KeyCode::Char('n') => {
+                    if self.repos.len() > 1 {
+                        self.set_active((self.active + 1) % self.repos.len());
+                    }
+                    return;
+                }
+                KeyCode::Char('p') => {
+                    if self.repos.len() > 1 {
+                        self.set_active((self.active + self.repos.len() - 1) % self.repos.len());
+                    }
+                    return;
+                }
+                KeyCode::Enter if self.editing == Editing::Message => return self.commit(false, None),
+                _ => {}
+            }
+        }
+        if ctrl && k.code == KeyCode::Char('n') {
+            self.mode = Mode::Resize;
+            self.editing = Editing::None;
+            return;
+        }
+
+        match self.editing {
+            Editing::Message => return self.message_key(k),
+            Editing::Find => return self.find_key(k),
+            Editing::None => {}
+        }
+
+        match k.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Tab => self.cycle_focus(1),
+            KeyCode::BackTab => self.cycle_focus(-1),
+            KeyCode::Char('[') => {
+                if !self.repos.is_empty() {
+                    self.set_active((self.active + self.repos.len() - 1) % self.repos.len());
+                }
+            }
+            KeyCode::Char(']') => {
+                if !self.repos.is_empty() {
+                    self.set_active((self.active + 1) % self.repos.len());
+                }
+            }
+            KeyCode::Char('i') => {
+                self.focus = Pane::Scm;
+                self.editing = Editing::Message;
+            }
+            KeyCode::Char('f') => self.fetch(self.active),
+            KeyCode::Char('p') => self.pull(self.active),
+            KeyCode::Char('P') => self.push(self.active),
+            KeyCode::Char('S') => self.sync(self.active),
+            KeyCode::Char('R') => self.refresh_all(),
+            KeyCode::Char('z') => self.toggle_max(),
+            KeyCode::Char('O') => {
+                if self.bottom == Bottom::Output && self.focus == Pane::Diff {
+                    self.bottom = Bottom::Changes;
+                } else {
+                    self.show_output();
+                }
+            }
+            KeyCode::Char('T') => self.theme_menu(self.areas.main.x + 2, self.areas.main.y + 1),
+            KeyCode::Char('/') => self.open_find(),
+            KeyCode::Char('n') if self.focus == Pane::Graph => self.find_update(true, 1),
+            KeyCode::Char('N') if self.focus == Pane::Graph => self.find_update(true, -1),
+            _ => match self.focus {
+                Pane::Repos => self.repos_key(k),
+                Pane::Scm => self.scm_key(k),
+                Pane::Graph => self.graph_key(k),
+                Pane::Diff if self.bottom == Bottom::Output => self.output_key(k),
+                Pane::Diff => self.diff_key(k),
+            },
+        }
+    }
+
+    pub fn refresh_all(&mut self) {
+        for i in 0..self.repos.len() {
+            self.repos[i].last_status = None;
+            self.request_status(i);
+        }
+        let i = self.active;
+        self.request_log(i);
+        self.refresh_diff();
+        self.toast("Refreshed", false);
+    }
+
+    fn open_find(&mut self) {
+        self.focus = Pane::Graph;
+        self.editing = Editing::Find;
+        if let Some(r) = self.repo_mut() {
+            let q = r.view.find_query.clone();
+            r.view.find = Some(TextEdit::with_text(&q, false));
+        }
+    }
+
+    fn find_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => {
+                self.editing = Editing::None;
+                if let Some(r) = self.repo_mut() {
+                    r.view.find = None;
+                }
+            }
+            KeyCode::Enter | KeyCode::Down => self.find_update(true, 1),
+            KeyCode::Up => self.find_update(true, -1),
+            _ => {
+                if let Some(f) = self.repo_mut().and_then(|r| r.view.find.as_mut()) {
+                    if f.handle_key(&k) {
+                        self.find_update(false, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn message_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => self.editing = Editing::None,
+            KeyCode::Tab => {
+                self.editing = Editing::None;
+            }
+            KeyCode::Enter if ctrl => self.commit(false, None),
+            KeyCode::Char('s') if ctrl => self.commit(false, None),
+            KeyCode::Down if self.repo().map(|r| r.scm.msg.row + 1 >= r.scm.msg.lines.len()).unwrap_or(true) => {
+                self.editing = Editing::None;
+            }
+            _ => {
+                if let Some(r) = self.repo_mut() {
+                    r.scm.msg.handle_key(&k);
+                }
+            }
+        }
+    }
+
+    fn repos_key(&mut self, k: KeyEvent) {
+        let n = self.repos.len();
+        if n == 0 {
+            if k.code == KeyCode::Char('a') {
+                self.add_repo_dialog();
+            }
+            return;
+        }
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => self.set_active((self.active + 1).min(n - 1)),
+            KeyCode::Char('k') | KeyCode::Up => self.set_active(self.active.saturating_sub(1)),
+            KeyCode::Home | KeyCode::Char('g') => self.set_active(0),
+            KeyCode::End | KeyCode::Char('G') => self.set_active(n - 1),
+            KeyCode::Enter | KeyCode::Char('l') => self.focus = Pane::Graph,
+            KeyCode::Char('a') => self.add_repo_dialog(),
+            KeyCode::Char('m') | KeyCode::Char('.') | KeyCode::Menu => {
+                let y = self.areas.repos.y + 1 + self.active as u16;
+                self.repo_menu(self.active, self.areas.repos.x + 4, y + 1);
+            }
+            _ => {}
+        }
+    }
+
+    fn scm_key(&mut self, k: KeyEvent) {
+        let rows = self.scm_rows();
+        let sel = self.repo().map(|r| r.scm.sel).unwrap_or(0);
+        let cur = rows.get(sel).copied();
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => self.scm_select(sel + 1),
+            KeyCode::Char('k') | KeyCode::Up => {
+                if sel == 0 {
+                    self.editing = Editing::Message;
+                } else {
+                    self.scm_select(sel - 1)
+                }
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.scm_select(0),
+            KeyCode::Char('G') | KeyCode::End => self.scm_select(rows.len().saturating_sub(1)),
+            KeyCode::Char('s') if ctrl => self.commit(false, None),
+            KeyCode::Enter if ctrl => self.commit(false, None),
+            KeyCode::Char('c') => self.press_primary(),
+            KeyCode::Char('a') => self.scm_group_action(Group::Changes, ScmBtn::Stage),
+            KeyCode::Char('u') => self.scm_group_action(Group::Staged, ScmBtn::Unstage),
+            KeyCode::Enter => match cur {
+                Some(ScmRow::Header(g)) => self.toggle_group(g),
+                Some(row) => self.open_scm_diff(row),
+                None => self.editing = Editing::Message,
+            },
+            KeyCode::Char(' ') | KeyCode::Char('s') => match cur {
+                Some(ScmRow::Header(Group::Staged)) | Some(ScmRow::File(Group::Staged, _)) => self.scm_button(cur.unwrap(), ScmBtn::Unstage),
+                Some(row) => self.scm_button(row, ScmBtn::Stage),
+                None => {}
+            },
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(row @ (ScmRow::File(Group::Changes, _) | ScmRow::Header(Group::Changes))) = cur {
+                    self.scm_button(row, ScmBtn::Discard);
+                }
+            }
+            KeyCode::Char('m') | KeyCode::Char('.') | KeyCode::Menu => {
+                if let Some(row) = cur {
+                    let y = self.areas.scm_list.y + (sel.saturating_sub(self.repo().map(|r| r.scm.scroll).unwrap_or(0))) as u16;
+                    self.scm_menu(row, self.areas.scm_list.x + 4, y + 1);
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                if let Some(ScmRow::Header(g)) = cur {
+                    self.set_group_collapsed(g, true);
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                if let Some(ScmRow::Header(g)) = cur {
+                    self.set_group_collapsed(g, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn group_index(g: Group) -> usize {
+        match g {
+            Group::Merge => 0,
+            Group::Staged => 1,
+            Group::Changes => 2,
+        }
+    }
+
+    pub fn toggle_group(&mut self, g: Group) {
+        if let Some(r) = self.repo_mut() {
+            let gi = Self::group_index(g);
+            r.scm.collapsed[gi] = !r.scm.collapsed[gi];
+        }
+        self.clamp_scm();
+    }
+
+    fn set_group_collapsed(&mut self, g: Group, c: bool) {
+        if let Some(r) = self.repo_mut() {
+            r.scm.collapsed[Self::group_index(g)] = c;
+        }
+        self.clamp_scm();
+    }
+
+    fn graph_key(&mut self, k: KeyEvent) {
+        let Some(r) = self.repo() else { return };
+        let sel = r.view.sel;
+        let n = r.nodes.len();
+        let page = (self.areas.graph_list.height as usize).max(2) - 1;
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => self.graph_select(sel + 1),
+            KeyCode::Char('k') | KeyCode::Up => self.graph_select(sel.saturating_sub(1)),
+            KeyCode::Char('d') if ctrl => self.graph_select(sel + page / 2),
+            KeyCode::Char('u') if ctrl => self.graph_select(sel.saturating_sub(page / 2)),
+            KeyCode::PageDown => self.graph_select(sel + page),
+            KeyCode::PageUp => self.graph_select(sel.saturating_sub(page)),
+            KeyCode::Char('g') | KeyCode::Home => self.graph_select(0),
+            KeyCode::Char('G') | KeyCode::End => self.graph_select(n.saturating_sub(1)),
+            KeyCode::Enter | KeyCode::Char(' ') => self.toggle_expand(sel),
+            KeyCode::Esc => {
+                if let Some(r) = self.repo_mut() {
+                    r.view.expanded = None;
+                    r.view.details = None;
+                }
+            }
+            KeyCode::Char('J') => self.move_detail_sel(1),
+            KeyCode::Char('K') => self.move_detail_sel(-1),
+            KeyCode::Char('m') | KeyCode::Char('.') | KeyCode::Menu => {
+                let rows = self.drows();
+                let scroll = self.repo().map(|r| r.view.scroll).unwrap_or(0);
+                let pos = rows.iter().position(|d| *d == DRow::Node(sel)).unwrap_or(0);
+                let y = self.areas.graph_list.y + pos.saturating_sub(scroll) as u16;
+                self.graph_menu(sel, self.areas.graph_list.x + 10, y + 1);
+            }
+            KeyCode::Char('b') => {
+                if let Some(id) = self.repo().and_then(|r| r.nodes.get(sel)).filter(|n| n.kind == NodeKind::Commit).map(|n| n.id.clone()) {
+                    self.dlg_create_branch(id);
+                }
+            }
+            KeyCode::Char('t') => {
+                if let Some(id) = self.repo().and_then(|r| r.nodes.get(sel)).filter(|n| n.kind == NodeKind::Commit).map(|n| n.id.clone()) {
+                    self.dlg_add_tag(id);
+                }
+            }
+            KeyCode::Char('o') => self.checkout_node(sel),
+            KeyCode::Char('c') => self.toggle_compact(),
+            KeyCode::Char('r') => {
+                let i = self.active;
+                if let Some(r) = self.repos.get_mut(i) {
+                    r.view.show_remotes = !r.view.show_remotes;
+                }
+                self.request_log(i);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn toggle_compact(&mut self) {
+        self.graph_compact = !self.graph_compact;
+        crate::theme::config_set("compact_graph", toml::Value::Boolean(self.graph_compact));
+        self.ensure_graph_visible();
+    }
+
+    /// Checkout the first local branch on a node, falling back to the commit.
+    fn checkout_node(&mut self, ni: usize) {
+        let Some(node) = self.repo().and_then(|r| r.nodes.get(ni)).cloned() else { return };
+        if node.kind != NodeKind::Commit {
+            return;
+        }
+        if let Some(b) = node.refs.iter().find(|r| r.kind == RefKind::Local) {
+            self.op_active("Checkout", a(&["checkout", &b.name]));
+        } else if let Some(rb) = node.refs.iter().find(|r| matches!(r.kind, RefKind::Remote { .. })) {
+            let RefKind::Remote { remote } = &rb.kind else { return };
+            let b = rb.name.strip_prefix(&format!("{remote}/")).unwrap_or(&rb.name).to_string();
+            self.dlg_checkout_remote(rb.name.clone(), b);
+        } else {
+            let id = node.id.clone();
+            let d = Dialog::new("Checkout Commit", format!("Are you sure you want to checkout commit '{}'? This will result in a 'detached HEAD' state.", short(&id))).ok("Yes, checkout", move |app, _| app.op_active("Checkout", a(&["checkout", &id])));
+            self.dialog = Some(d);
+        }
+    }
+
+    fn diff_key(&mut self, k: KeyEvent) {
+        let page = (self.areas.diff_body.height as usize).max(2) - 1;
+        let n = self.diff.lines.len();
+        let d = &mut self.diff;
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => d.scroll = (d.scroll + 1).min(n.saturating_sub(1)),
+            KeyCode::Char('k') | KeyCode::Up => d.scroll = d.scroll.saturating_sub(1),
+            KeyCode::Char('h') | KeyCode::Left => d.hscroll = d.hscroll.saturating_sub(4),
+            KeyCode::Char('l') | KeyCode::Right => d.hscroll += 4,
+            KeyCode::PageDown | KeyCode::Char(' ') => d.scroll = (d.scroll + page).min(n.saturating_sub(1)),
+            KeyCode::PageUp => d.scroll = d.scroll.saturating_sub(page),
+            KeyCode::Char('g') | KeyCode::Home => d.scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => d.scroll = n.saturating_sub(page),
+            KeyCode::Char('}') => {
+                if let Some(p) = d.lines.iter().enumerate().skip(d.scroll + 1).find(|(_, l)| l.kind == DiffKind::Hunk).map(|(i, _)| i) {
+                    d.scroll = p;
+                }
+            }
+            KeyCode::Char('{') => {
+                if let Some(p) = d.lines.iter().enumerate().take(d.scroll).rev().find(|(_, l)| l.kind == DiffKind::Hunk).map(|(i, _)| i) {
+                    d.scroll = p;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn menu_key(&mut self, k: KeyEvent) {
+        let Some(m) = &mut self.menu else { return };
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.close_menu(),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                m.move_sel(1);
+                self.preview_theme();
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                m.move_sel(-1);
+                self.preview_theme();
+            }
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('l') => {
+                let s = m.sel;
+                self.run_menu_item(s);
+            }
+            _ => {}
+        }
+    }
+
+    fn run_menu_item(&mut self, i: usize) {
+        let Some(mut m) = self.menu.take() else { return };
+        if let Some(it) = m.items.get_mut(i) {
+            if it.enabled {
+                if let Some(f) = it.action.take() {
+                    f(self);
+                    return;
+                }
+            }
+        }
+        self.menu = Some(m);
+    }
+
+    fn dialog_key(&mut self, k: KeyEvent) {
+        let Some(d) = &mut self.dialog else { return };
+        let n = d.n_focus();
+        match k.code {
+            KeyCode::Esc => self.dialog = None,
+            KeyCode::Tab | KeyCode::Down => d.focus = (d.focus + 1) % n,
+            KeyCode::BackTab | KeyCode::Up => d.focus = (d.focus + n - 1) % n,
+            KeyCode::Enter => {
+                if d.cancel && d.focus == d.ok_index() + 1 {
+                    self.dialog = None;
+                } else {
+                    self.dialog_ok();
+                }
+            }
+            _ => {
+                let focus = d.focus;
+                match d.fields.get_mut(focus) {
+                    Some(Field::Text { edit, .. }) => {
+                        edit.handle_key(&k);
+                    }
+                    Some(Field::Check { checked, .. }) => {
+                        if k.code == KeyCode::Char(' ') {
+                            *checked = !*checked;
+                        }
+                    }
+                    Some(Field::Select { options, sel, .. }) => match k.code {
+                        KeyCode::Left | KeyCode::Char('h') => *sel = (*sel + options.len() - 1) % options.len(),
+                        KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => *sel = (*sel + 1) % options.len(),
+                        _ => {}
+                    },
+                    None => {
+                        if matches!(k.code, KeyCode::Left | KeyCode::Right) && d.cancel {
+                            d.focus = if d.focus == d.ok_index() { d.ok_index() + 1 } else { d.ok_index() };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn dialog_ok(&mut self) {
+        let Some(mut d) = self.dialog.take() else { return };
+        if let Some(f) = d.on_ok.take() {
+            f(self, &d);
+        }
+    }
+
+    fn resize_key(&mut self, k: KeyEvent) {
+        let step = 0.02;
+        let left = matches!(self.focus, Pane::Repos | Pane::Scm);
+        match k.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('q') => self.mode = Mode::Normal,
+            KeyCode::Char('h') | KeyCode::Left => self.side = (self.side - step).clamp(0.1, 0.8),
+            KeyCode::Char('l') | KeyCode::Right => self.side = (self.side + step).clamp(0.1, 0.8),
+            KeyCode::Char('k') | KeyCode::Up => {
+                if left {
+                    self.repos_h = (self.repos_h - step).clamp(0.08, 0.85);
+                } else {
+                    self.diff_h = (self.diff_h + step).clamp(0.08, 0.9);
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if left {
+                    self.repos_h = (self.repos_h + step).clamp(0.08, 0.85);
+                } else {
+                    self.diff_h = (self.diff_h - step).clamp(0.08, 0.9);
+                }
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => self.grow(step),
+            KeyCode::Char('-') => self.grow(-step),
+            KeyCode::Tab => self.cycle_focus(1),
+            _ => {}
+        }
+    }
+
+    /// Grow (or shrink) the focused pane in both directions.
+    fn grow(&mut self, d: f32) {
+        match self.focus {
+            Pane::Repos => {
+                self.side = (self.side + d).clamp(0.1, 0.8);
+                self.repos_h = (self.repos_h + d).clamp(0.08, 0.85);
+            }
+            Pane::Scm => {
+                self.side = (self.side + d).clamp(0.1, 0.8);
+                self.repos_h = (self.repos_h - d).clamp(0.08, 0.85);
+            }
+            Pane::Graph => {
+                self.side = (self.side - d).clamp(0.1, 0.8);
+                self.diff_h = (self.diff_h - d).clamp(0.08, 0.9);
+            }
+            Pane::Diff => {
+                self.side = (self.side - d).clamp(0.1, 0.8);
+                self.diff_h = (self.diff_h + d).clamp(0.08, 0.9);
+            }
+        }
+    }
+
+    fn toggle_max(&mut self) {
+        self.maximized = if self.maximized == Some(self.focus) { None } else { Some(self.focus) };
+    }
+
+    fn set_focus(&mut self, p: Pane) {
+        if p != Pane::Scm && self.editing == Editing::Message {
+            self.editing = Editing::None;
+        }
+        if p != Pane::Graph && self.editing == Editing::Find {
+            self.editing = Editing::None;
+        }
+        self.focus = p;
+        match p {
+            Pane::Repos | Pane::Scm => self.last_left = p,
+            _ => self.last_right = p,
+        }
+        if let Some(m) = self.maximized {
+            if m != p {
+                self.maximized = Some(p);
+            }
+        }
+    }
+
+    fn focus_dir(&mut self, d: char) {
+        let p = match (d, self.focus) {
+            ('h', Pane::Graph | Pane::Diff) => self.last_left,
+            ('l', Pane::Repos | Pane::Scm) => self.last_right,
+            ('j', Pane::Repos) => Pane::Scm,
+            ('k', Pane::Scm) => Pane::Repos,
+            ('j', Pane::Graph) => Pane::Diff,
+            ('k', Pane::Diff) => Pane::Graph,
+            (_, p) => p,
+        };
+        self.set_focus(p);
+    }
+
+    fn cycle_focus(&mut self, d: i32) {
+        let order = [Pane::Repos, Pane::Scm, Pane::Graph, Pane::Diff];
+        let i = order.iter().position(|p| *p == self.focus).unwrap_or(0) as i32;
+        self.set_focus(order[(i + d).rem_euclid(4) as usize]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Input: mouse
+    // -----------------------------------------------------------------------
+
+    pub fn hit_at(&self, x: u16, y: u16) -> Option<Hit> {
+        let p = Position { x, y };
+        self.hits.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, h)| h.clone())
+    }
+
+    fn pane_of(&self, x: u16, y: u16) -> Option<Pane> {
+        let p = Position { x, y };
+        let a = &self.areas;
+        [(a.repos, Pane::Repos), (a.scm, Pane::Scm), (a.graph, Pane::Graph), (a.diff, Pane::Diff)].into_iter().find(|(r, _)| r.contains(p)).map(|(_, p)| p)
+    }
+
+    fn on_mouse(&mut self, m: MouseEvent) {
+        let (x, y) = (m.column, m.row);
+        match m.kind {
+            MouseEventKind::Moved => {
+                self.hover = Some((x, y));
+                let h = self.hit_at(x, y);
+                if let Some(Hit::MenuItem(i)) = h {
+                    if let Some(menu) = &mut self.menu {
+                        if menu.items.get(i).map(|it| it.enabled).unwrap_or(false) && menu.sel != i {
+                            menu.sel = i;
+                            self.preview_theme();
+                        }
+                    }
+                }
+                if h == self.hover_hit {
+                    self.dirty = false;
+                }
+                self.hover_hit = h;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let dbl = self.last_click.map(|(t, lx, ly)| t.elapsed() < Duration::from_millis(400) && lx == x && ly == y).unwrap_or(false);
+                self.last_click = Some((Instant::now(), x, y));
+                self.left_click(x, y, dbl);
+            }
+            MouseEventKind::Down(MouseButton::Right) => self.right_click(x, y),
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(s) = self.drag {
+                    let a = self.areas.main;
+                    match s {
+                        Split::Side => self.side = ((x.saturating_sub(a.x) + 1) as f32 / a.width.max(1) as f32).clamp(0.1, 0.8),
+                        Split::ReposScm => self.repos_h = ((y.saturating_sub(a.y) + 1) as f32 / a.height.max(1) as f32).clamp(0.08, 0.85),
+                        Split::GraphDiff => self.diff_h = (1.0 - (y.saturating_sub(a.y) + 1) as f32 / a.height.max(1) as f32).clamp(0.08, 0.9),
+                    }
+                }
+            }
+            MouseEventKind::Up(_) => self.drag = None,
+            MouseEventKind::ScrollDown => self.scroll_at(x, y, 3),
+            MouseEventKind::ScrollUp => self.scroll_at(x, y, -3),
+            _ => self.dirty = false,
+        }
+    }
+
+    fn scroll_at(&mut self, x: u16, y: u16, d: i32) {
+        if self.menu.is_some() || self.dialog.is_some() {
+            return;
+        }
+        let hit = self.hit_at(x, y);
+        let detail_h = self.detail_height();
+        let gl = self.areas.graph_list.height as usize;
+        let sl = self.areas.scm_list.height as usize;
+        let dl = self.areas.diff_body.height as usize;
+        let rows_n = self.drows().len();
+        let scm_n = self.scm_rows().len();
+        let add = |v: usize, max: usize| ((v as i64 + d as i64).max(0) as usize).min(max);
+        match self.pane_of(x, y) {
+            Some(Pane::Graph) => {
+                if matches!(hit, Some(Hit::DetailFile(_)) | Some(Hit::DetailArea)) {
+                    if let Some(r) = self.repo_mut() {
+                        let n = r.view.details.as_ref().map(|d| d.files.len()).unwrap_or(0);
+                        let vis = detail_h.saturating_sub(3);
+                        if n > vis {
+                            r.view.detail_scroll = add(r.view.detail_scroll, n - vis);
+                            return;
+                        }
+                    }
+                }
+                let mut at_end = false;
+                if let Some(r) = self.repo_mut() {
+                    r.view.scroll = add(r.view.scroll, rows_n.saturating_sub(gl));
+                    at_end = r.view.scroll + gl + 1 >= rows_n;
+                }
+                if d > 0 {
+                    self.maybe_load_more(at_end);
+                }
+            }
+            Some(Pane::Scm) => {
+                if let Some(r) = self.repo_mut() {
+                    r.scm.scroll = add(r.scm.scroll, scm_n.saturating_sub(sl));
+                }
+            }
+            Some(Pane::Diff) if self.bottom == Bottom::Output => {
+                if d < 0 {
+                    self.out.follow = false;
+                }
+                self.out.scroll = add(self.out.scroll, self.out.lines.len().saturating_sub(1));
+            }
+            Some(Pane::Diff) => {
+                self.diff.scroll = add(self.diff.scroll, self.diff.lines.len().saturating_sub(dl.min(self.diff.lines.len())));
+            }
+            Some(Pane::Repos) => {
+                let h = self.areas.repos.height.saturating_sub(2) as usize;
+                self.repos_scroll = add(self.repos_scroll, (self.repos.len() + 1).saturating_sub(h));
+            }
+            None => {}
+        }
+    }
+
+    fn left_click(&mut self, x: u16, y: u16, dbl: bool) {
+        let hit = self.hit_at(x, y);
+        if self.menu.is_some() {
+            match hit {
+                Some(Hit::MenuItem(i)) => self.run_menu_item(i),
+                Some(Hit::MenuArea) => {}
+                _ => self.close_menu(),
+            }
+            return;
+        }
+        if self.dialog.is_some() {
+            match hit {
+                Some(Hit::DialogBtn(true)) => self.dialog_ok(),
+                Some(Hit::DialogBtn(false)) => self.dialog = None,
+                Some(Hit::DialogField(i)) => {
+                    if let Some(d) = &mut self.dialog {
+                        d.focus = i;
+                        d.activate_field(i);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.help {
+            self.help = false;
+            return;
+        }
+        if let Some(p) = self.pane_of(x, y) {
+            self.set_focus(p);
+        }
+        let Some(hit) = hit else { return };
+        match hit {
+            Hit::Splitter(s) => self.drag = Some(s),
+            Hit::RepoRow(i) => self.set_active(i),
+            Hit::AddRepo => self.add_repo_dialog(),
+            Hit::MsgBox => {
+                self.editing = Editing::Message;
+                let mb = self.areas.msg_box;
+                if let Some(r) = self.repo_mut() {
+                    let first = r.scm.msg.row.saturating_sub(mb.height.saturating_sub(1) as usize);
+                    r.scm.msg.click((x - mb.x) as usize, (y - mb.y) as usize + first);
+                }
+            }
+            Hit::CommitBtn => self.press_primary(),
+            Hit::CommitDrop => self.commit_dropdown(x.saturating_sub(30), y + 1),
+            Hit::State(b) => self.state_action(b),
+            Hit::ScmRow(i) => {
+                let rows = self.scm_rows();
+                match rows.get(i) {
+                    Some(ScmRow::Header(g)) => {
+                        let g = *g;
+                        if let Some(r) = self.repo_mut() {
+                            r.scm.sel = i;
+                        }
+                        self.toggle_group(g);
+                    }
+                    Some(_) => self.scm_select(i),
+                    None => {}
+                }
+            }
+            Hit::ScmRowBtn(i, b) => {
+                if let Some(row) = self.scm_rows().get(i).copied() {
+                    if let Some(r) = self.repo_mut() {
+                        r.scm.sel = i;
+                    }
+                    self.scm_button(row, b);
+                }
+            }
+            Hit::Tool(t) => match t {
+                Tool::Branches => self.branches_menu(x, y + 1),
+                Tool::Remotes => {
+                    let i = self.active;
+                    if let Some(r) = self.repos.get_mut(i) {
+                        r.view.show_remotes = !r.view.show_remotes;
+                    }
+                    self.request_log(i);
+                }
+                Tool::Find => self.open_find(),
+                Tool::Compact => self.toggle_compact(),
+                Tool::Refresh => self.refresh_all(),
+                Tool::Fetch => self.fetch(self.active),
+                Tool::Pull => self.pull(self.active),
+                Tool::Push => self.push(self.active),
+            },
+            Hit::GraphRow(i) => {
+                if dbl {
+                    return;
+                }
+                self.toggle_expand(i);
+            }
+            Hit::GraphRef(i, ri) => {
+                if dbl {
+                    // Double click on a branch label checks it out (git-graph behaviour).
+                    let rf = self.repo().and_then(|r| r.nodes.get(i)).and_then(|n| n.refs.get(ri)).cloned();
+                    if let Some(rf) = rf {
+                        match &rf.kind {
+                            RefKind::Local => self.op_active("Checkout", a(&["checkout", &rf.name])),
+                            RefKind::Remote { remote } => {
+                                let b = rf.name.strip_prefix(&format!("{remote}/")).unwrap_or(&rf.name).to_string();
+                                self.dlg_checkout_remote(rf.name.clone(), b);
+                            }
+                            RefKind::Tag => {}
+                        }
+                    }
+                    return;
+                }
+                self.graph_select_no_follow(i);
+            }
+            Hit::DetailFile(k) => self.open_detail_file(k),
+            Hit::DetailClose => {
+                if let Some(r) = self.repo_mut() {
+                    r.view.expanded = None;
+                    r.view.details = None;
+                }
+            }
+            Hit::LoadMore => {
+                let i = self.active;
+                if let Some(r) = self.repos.get_mut(i) {
+                    r.view.max += PAGE;
+                }
+                self.request_log(i);
+            }
+            Hit::FindBox => {
+                self.editing = Editing::Find;
+            }
+            Hit::BottomTab(b) => self.set_bottom(b),
+            Hit::Out(b) => self.out_button(b),
+            _ => {}
+        }
+    }
+
+    fn right_click(&mut self, x: u16, y: u16) {
+        if self.dialog.is_some() {
+            return;
+        }
+        if self.menu.is_some() {
+            self.close_menu();
+            return;
+        }
+        if let Some(p) = self.pane_of(x, y) {
+            self.set_focus(p);
+        }
+        let mx = x;
+        let my = y + 1;
+        match self.hit_at(x, y) {
+            Some(Hit::RepoRow(i)) => {
+                self.set_active(i);
+                self.repo_menu(i, mx, my);
+            }
+            Some(Hit::ScmRow(i)) | Some(Hit::ScmRowBtn(i, _)) => {
+                if let Some(row) = self.scm_rows().get(i).copied() {
+                    if let Some(r) = self.repo_mut() {
+                        r.scm.sel = i;
+                    }
+                    self.scm_menu(row, mx, my);
+                }
+            }
+            Some(Hit::GraphRow(i)) => {
+                self.graph_select_no_follow(i);
+                self.graph_menu(i, mx, my);
+            }
+            Some(Hit::GraphRef(i, ri)) => {
+                self.graph_select_no_follow(i);
+                self.ref_menu(i, ri, mx, my);
+            }
+            Some(Hit::CommitBtn) | Some(Hit::CommitDrop) | Some(Hit::MsgBox) => self.commit_dropdown(mx, my),
+            _ => {}
+        }
+    }
+
+    fn graph_select_no_follow(&mut self, i: usize) {
+        if let Some(r) = self.repo_mut() {
+            if i < r.nodes.len() {
+                r.view.sel = i;
+                r.view.sel_id = Some(r.nodes[i].id.clone());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Themes
+// ---------------------------------------------------------------------------
+
+impl App {
+    pub fn theme_menu(&mut self, x: u16, y: u16) {
+        let cur = crate::theme::current_name();
+        self.theme_orig = Some(cur.clone());
+        let mut items: Vec<MenuItem> = crate::theme::list()
+            .into_iter()
+            .map(|(name, builtin)| {
+                let n2 = name.clone();
+                MenuItem {
+                    hint: if builtin { String::new() } else { "user".into() },
+                    checked: Some(name == cur),
+                    ..item(name, move |app| {
+                        crate::theme::set(&n2);
+                        crate::theme::save_config_theme(&n2);
+                        app.theme_orig = None;
+                        app.toast(format!("Theme: {n2}"), false);
+                    })
+                }
+            })
+            .collect();
+        let sel = items.iter().position(|i| i.checked == Some(true)).unwrap_or(0);
+        items.push(MenuItem::sep());
+        items.push(item("Customize Current Theme…", |app| app.customize_theme()));
+        items.push(item("Open Themes Folder in Terminal", |app| {
+            let dir = crate::theme::themes_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+            let id = app.repo().map(|r| r.id).unwrap_or(0);
+            app.theme_orig = None;
+            app.foreground = Some(Foreground { dir, program: shell, args: vec![], pause: false, repo: id });
+        }));
+        let mut m = Menu::new(x, y, items).titled("Color Theme");
+        m.sel = sel;
+        m.theme_preview = true;
+        self.menu = Some(m);
+    }
+
+    /// Apply the theme under the menu selection (live preview).
+    fn preview_theme(&mut self) {
+        let Some(m) = &self.menu else { return };
+        if !m.theme_preview {
+            return;
+        }
+        if let Some(it) = m.items.get(m.sel) {
+            if it.checked.is_some() {
+                crate::theme::set(&it.label.clone());
+            }
+        }
+    }
+
+    pub fn close_menu(&mut self) {
+        if let Some(m) = self.menu.take() {
+            if m.theme_preview {
+                if let Some(orig) = self.theme_orig.take() {
+                    crate::theme::set(&orig);
+                }
+            }
+        }
+    }
+
+    /// Write the current theme to the user themes folder and open it in $EDITOR.
+    fn customize_theme(&mut self) {
+        let name = self.theme_orig.take().unwrap_or_else(crate::theme::current_name);
+        crate::theme::set(&name);
+        let dir = crate::theme::themes_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join(format!("{name}.toml"));
+        if !file.exists() {
+            if let Some(src) = crate::theme::export(&name) {
+                let _ = std::fs::write(&file, src);
+            }
+        }
+        let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
+        let id = self.repo().map(|r| r.id).unwrap_or(0);
+        self.foreground = Some(Foreground { dir, program: editor, args: vec![file.to_string_lossy().into_owned()], pause: false, repo: id });
+        self.reload_theme_after_fg = Some(name);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output panel
+// ---------------------------------------------------------------------------
+
+impl App {
+    pub fn show_output(&mut self) {
+        self.bottom = Bottom::Output;
+        self.set_focus(Pane::Diff);
+        self.out.follow = true;
+        self.out.unseen_errors = 0;
+        self.out.seen_seq = git::log_seq();
+        self.rebuild_output();
+        self.dirty = true;
+    }
+
+    /// Rebuild the OUTPUT lines when new git commands were logged.
+    pub fn rebuild_output(&mut self) {
+        let seq = git::log_seq();
+        if seq == self.out.built_seq && self.out.verbose == self.out.built_verbose {
+            return;
+        }
+        let entries = git::log_snapshot();
+        // Badge: failed user commands while the OUTPUT tab is hidden.
+        if self.bottom == Bottom::Output && self.maximized.is_none_or(|m| m == Pane::Diff) {
+            self.out.seen_seq = seq;
+            self.out.unseen_errors = 0;
+        } else {
+            self.out.unseen_errors = entries.iter().filter(|e| e.seq > self.out.seen_seq && e.user && !e.ok).count();
+        }
+        let mut lines = Vec::with_capacity(entries.len() * 2);
+        for e in &entries {
+            if !(e.user || !e.ok || self.out.verbose) {
+                continue;
+            }
+            let kind = if !e.ok {
+                OutKind::Failed
+            } else if e.user {
+                OutKind::Ok
+            } else {
+                OutKind::Background
+            };
+            let meta = if e.ok { format!("{}ms", e.millis) } else { format!("exit {} · {}ms", e.code, e.millis) };
+            lines.push(OutLine { kind, time: e.time.format("%H:%M:%S%.3f").to_string(), repo: e.repo.clone(), text: e.cmd.clone(), meta });
+            for l in &e.stdout {
+                lines.push(OutLine { kind: OutKind::Stdout, time: String::new(), repo: String::new(), text: l.clone(), meta: String::new() });
+            }
+            for l in &e.stderr {
+                let k = if e.ok { OutKind::Stderr } else { OutKind::StderrFailed };
+                lines.push(OutLine { kind: k, time: String::new(), repo: String::new(), text: l.clone(), meta: String::new() });
+            }
+        }
+        self.out.lines = lines;
+        self.out.built_seq = seq;
+        self.out.built_verbose = self.out.verbose;
+        self.dirty = true;
+    }
+
+    fn output_key(&mut self, k: KeyEvent) {
+        let page = (self.areas.diff_body.height as usize).max(2) - 1;
+        let n = self.out.lines.len();
+        let o = &mut self.out;
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => o.scroll += 1,
+            KeyCode::Char('k') | KeyCode::Up => {
+                o.follow = false;
+                o.scroll = o.scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => o.scroll += page,
+            KeyCode::PageUp => {
+                o.follow = false;
+                o.scroll = o.scroll.saturating_sub(page);
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                o.follow = false;
+                o.scroll = 0;
+            }
+            KeyCode::Char('G') | KeyCode::End => o.follow = true,
+            KeyCode::Char('v') => self.out_button(OutBtn::Verbose),
+            KeyCode::Char('x') => self.out_button(OutBtn::Clear),
+            KeyCode::Char('c') => self.bottom = Bottom::Changes,
+            _ => {}
+        }
+        let _ = n;
+    }
+
+    pub fn out_button(&mut self, b: OutBtn) {
+        match b {
+            OutBtn::Verbose => {
+                self.out.verbose = !self.out.verbose;
+                self.rebuild_output();
+            }
+            OutBtn::Clear => {
+                git::log_clear();
+                self.rebuild_output();
+            }
+            OutBtn::Follow => self.out.follow = !self.out.follow,
+        }
+    }
+
+    fn set_bottom(&mut self, b: Bottom) {
+        if b == Bottom::Output {
+            self.show_output();
+        } else {
+            self.bottom = b;
+        }
+    }
+}
+
+fn r_is_active(i: usize, active: usize) -> bool {
+    i == active
+}
+
+fn node_matches(n: &Node, q: &str) -> bool {
+    n.subject.to_lowercase().contains(q) || n.author.to_lowercase().contains(q) || n.id.starts_with(q) || n.refs.iter().any(|r| r.name.to_lowercase().contains(q))
+}
+
+fn shellexpand(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(h) = std::env::var("HOME") {
+            return format!("{h}/{rest}");
+        }
+    }
+    s.to_string()
+}
+
+fn uncommitted_details(st: &Status) -> Details {
+    let mut files: Vec<DetailFile> = vec![];
+    for f in st.conflicts.iter().chain(st.staged.iter()).chain(st.unstaged.iter()) {
+        if files.iter().any(|x| x.path == f.path) {
+            continue;
+        }
+        files.push(DetailFile { path: f.path.clone(), orig: f.orig.clone(), code: f.code, added: None, deleted: None });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Details {
+        id: UNCOMMITTED.into(),
+        parents: st.head_oid.iter().cloned().collect(),
+        author: String::new(),
+        email: String::new(),
+        atime: 0,
+        committer: String::new(),
+        cemail: String::new(),
+        ctime: 0,
+        body: String::new(),
+        files,
+        base: Some("HEAD".into()),
+    }
+}
+
+pub fn parse_diff(s: &str) -> Vec<DiffLine> {
+    let mut out = Vec::new();
+    let (mut old, mut new) = (0u32, 0u32);
+    let mut in_hunk = false;
+    for line in s.lines() {
+        if line.starts_with("@@") {
+            // @@ -a,b +c,d @@
+            let mut it = line.split(' ');
+            it.next();
+            let o = it.next().unwrap_or("-0").trim_start_matches('-');
+            let n = it.next().unwrap_or("+0").trim_start_matches('+');
+            old = o.split(',').next().unwrap_or("0").parse().unwrap_or(0);
+            new = n.split(',').next().unwrap_or("0").parse().unwrap_or(0);
+            in_hunk = true;
+            out.push(DiffLine { kind: DiffKind::Hunk, old: None, new: None, text: line.to_string() });
+        } else if line.starts_with("diff --git") {
+            in_hunk = false;
+            out.push(DiffLine { kind: DiffKind::Meta, old: None, new: None, text: line.to_string() });
+        } else if !in_hunk {
+            out.push(DiffLine { kind: DiffKind::Meta, old: None, new: None, text: line.to_string() });
+        } else if let Some(t) = line.strip_prefix('+') {
+            out.push(DiffLine { kind: DiffKind::Add, old: None, new: Some(new), text: t.to_string() });
+            new += 1;
+        } else if let Some(t) = line.strip_prefix('-') {
+            out.push(DiffLine { kind: DiffKind::Del, old: Some(old), new: None, text: t.to_string() });
+            old += 1;
+        } else if line.starts_with('\\') {
+            out.push(DiffLine { kind: DiffKind::Meta, old: None, new: None, text: line.to_string() });
+        } else {
+            let t = line.strip_prefix(' ').unwrap_or(line);
+            out.push(DiffLine { kind: DiffKind::Ctx, old: Some(old), new: Some(new), text: t.to_string() });
+            old += 1;
+            new += 1;
+        }
+    }
+    out
+}

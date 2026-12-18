@@ -1,0 +1,16 @@
+# Example anygit theme. Install with:  anygit theme-install themes/synthwave-night.toml
+# Only bg, fg and accent are required; every other color is derived when omitted.
+# Colors: "#rrggbb", ANSI names ("red", "lightblue", "darkgray"), 256-color indexes ("236"), or "reset".
+# You can also start from a built-in theme:  extends = "tokyo-night"
+
+bg = "#0d0221"
+fg = "#e8e3f5"
+accent = "#ff2a6d"
+green = "#05ffa1"
+yellow = "#f9c80e"
+red = "#ff3864"
+blue = "#01cdfe"
+purple = "#b967ff"
+orange = "#ff8c42"
+cyan = "#05d9e8"
+graph = ["#ff2a6d", "#01cdfe", "#05ffa1", "#b967ff", "#f9c80e", "#ff8c42"]

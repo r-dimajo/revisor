@@ -1,0 +1,18 @@
+[package]
+name = "anygit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.46"
+libc = "0.2.191"
+ratatui = "0.30"
+serde_json = "1.0.157"
+toml = "0.9"
+unicode-width = "0.2.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
