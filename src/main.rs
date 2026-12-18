@@ -1,12 +1,15 @@
 //! anygit — a fast terminal Git client for workspaces with many repositories.
 
 mod app;
+mod editor;
 mod git;
 mod graph;
 mod icons;
+mod syntax;
 mod theme;
 mod tree;
 mod ui;
+mod update;
 mod widgets;
 
 use anyhow::Result;
@@ -24,6 +27,7 @@ USAGE:
     anygit themes                    List available color themes
     anygit theme-install FILE.toml   Install a theme into ~/.config/anygit/themes
     anygit theme-export NAME         Print a theme as TOML (a starting point for your own)
+    anygit update [--check]          Update to the latest release (--check: only report)
 
 Each PATH is a repository or a folder scanned for repositories (default: the
 current directory). VSCode .code-workspace files are supported.
@@ -38,6 +42,8 @@ OPTIONS:
 ";
 
 fn main() -> Result<()> {
+    // Resolved now: once a self-update replaces the file, /proc/self/exe reads "… (deleted)".
+    let exe = update::exe_path().ok();
     let mut args = std::env::args().skip(1).peekable();
     let mut paths: Vec<PathBuf> = vec![];
     let mut depth = 3usize;
@@ -78,6 +84,10 @@ fn main() -> Result<()> {
                     }
                 }
                 return Ok(());
+            }
+            "update" if paths.is_empty() => {
+                let check_only = args.next().as_deref() == Some("--check");
+                std::process::exit(cli_update(check_only));
             }
             "theme-export" if paths.is_empty() => {
                 let n = args.next().unwrap_or_else(theme::current_name);
@@ -147,11 +157,60 @@ fn main() -> Result<()> {
         }
     }
 
+    syntax::warm_up();
     let mut app = app::App::new(repos, root);
     let mut terminal = setup_terminal();
     let res = run(&mut terminal, &mut app);
     restore_terminal();
+    if app.restart && res.is_ok() {
+        if let Some(exe) = exe {
+            restart(&exe);
+        }
+    }
     res
+}
+
+/// Replace this process with the (just updated) binary, same arguments.
+fn restart(exe: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec();
+        eprintln!("anygit: could not restart {}: {err}", exe.display());
+    }
+}
+
+/// `anygit update [--check]`
+fn cli_update(check_only: bool) -> i32 {
+    let cur = update::current_version();
+    println!("anygit {cur}: checking https://github.com/{} for updates…", update::REPO);
+    match update::check_latest() {
+        Ok(None) => {
+            println!("Up to date.");
+            0
+        }
+        Ok(Some(r)) if check_only => {
+            println!("anygit {} is available: {}\nRun `anygit update` to install it.", r.version, r.url);
+            0
+        }
+        Ok(Some(r)) => {
+            println!("Installing anygit {}…", r.version);
+            match update::install(&r) {
+                Ok(p) => {
+                    println!("Updated {} to {}.", p.display(), r.version);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }
 
 fn setup_terminal() -> DefaultTerminal {

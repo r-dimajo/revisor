@@ -2,6 +2,7 @@
 
 use crate::git::{self, DetailFile, Details, DiffTarget, FileEntry, Group, LogData, LogOptions, Node, NodeKind, RefKind, RepoState, Status};
 use crate::graph::{self, Layout};
+use crate::editor::{Doc, Editor, Rev};
 use crate::widgets::{Dialog, Field, Menu, MenuItem, TextEdit, item};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -117,6 +118,14 @@ pub enum StateBtn {
     Abort,
 }
 
+/// What can be done to one change (hunk) in the file view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HunkAct {
+    Stage,
+    Unstage,
+    Revert,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     Pane(Pane),
@@ -148,6 +157,18 @@ pub enum Hit {
     Help,
     GraphHeader,
     Section(u8),
+    /// Text area of the built-in editor.
+    EditorText,
+    /// Clickable label in the editor title (toggle inline diff).
+    EditorInline,
+    /// "Collapse unchanged" toggle in the editor title.
+    EditorFold,
+    /// "Patch" toggle: show the change as a classic patch.
+    EditorPatch,
+    /// Action button on the change under the cursor.
+    EditorHunk(HunkAct),
+    /// "Update available" badge in the status bar.
+    Update,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,12 +204,16 @@ pub struct DiffLine {
     pub old: Option<u32>,
     pub new: Option<u32>,
     pub text: String,
+    /// Syntax highlighting of `text` (empty = plain).
+    pub spans: crate::syntax::Spans,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum After {
     Nothing,
     ClearMessage,
+    /// Reload the base of the file view (the index changed).
+    ReloadBase,
 }
 
 pub enum Msg {
@@ -197,6 +222,11 @@ pub enum Msg {
     Details { repo: u64, id: String, result: Result<Details, String> },
     Diff { generation: u64, result: Result<Vec<DiffLine>, String> },
     OpDone { repo: u64, label: String, result: Result<String, String>, after: After },
+    /// Base version of the file open in the editor (None = it does not exist there),
+    /// and the new contents of a read-only index buffer.
+    EditorBase { repo: u64, path: String, generation: u64, base: Option<Vec<u8>>, src: Option<Vec<u8>> },
+    UpdateCheck { manual: bool, result: Result<Option<crate::update::Release>, String> },
+    UpdateDone(Result<PathBuf, String>),
 }
 
 #[derive(Default)]
@@ -311,6 +341,8 @@ pub struct Areas {
     pub find_box: Rect,
     /// Graph table columns as (x, width): graph, description, date, author, commit.
     pub gcols: [(u16, u16); 5],
+    /// Editor text area (right of the gutter).
+    pub editor_text: Rect,
 }
 
 pub struct DiffView {
@@ -395,6 +427,25 @@ pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     diff_generation: u64,
+    /// The file view (shown in the CHANGES tab while open).
+    pub editor: Option<Editor>,
+    /// Working-tree buffers with unsaved edits that are not on screen.
+    pub parked: Vec<Editor>,
+    /// Show changes as a classic patch instead of the file view.
+    pub patch_view: bool,
+    /// Pane that Esc returns to from the file view.
+    editor_back: Pane,
+    /// Mouse drag selecting text in the editor.
+    editor_drag: bool,
+    /// Text copied or cut in the editor.
+    clipboard: String,
+    base_generation: u64,
+    last_disk_check: Instant,
+    /// A newer release found on GitHub.
+    pub update: Option<crate::update::Release>,
+    pub update_running: bool,
+    /// Re-exec anygit after quitting (after a self-update).
+    pub restart: bool,
 }
 
 fn a(v: &[&str]) -> Vec<String> {
@@ -463,6 +514,17 @@ impl App {
             tx,
             rx,
             diff_generation: 0,
+            editor: None,
+            parked: vec![],
+            patch_view: false,
+            editor_back: Pane::Scm,
+            editor_drag: false,
+            clipboard: String::new(),
+            base_generation: 0,
+            last_disk_check: Instant::now(),
+            update: None,
+            update_running: false,
+            restart: false,
         };
         for p in paths {
             app.add_repo(p);
@@ -477,6 +539,9 @@ impl App {
             app.request_status(i);
         }
         app.request_log(app.active);
+        if crate::update::should_check_now() {
+            app.check_updates(false);
+        }
         app
     }
 
@@ -530,6 +595,10 @@ impl App {
             self.spinner = self.spinner.wrapping_add(1);
             self.dirty = true;
         }
+        if now - self.last_disk_check > Duration::from_millis(1000) {
+            self.last_disk_check = now;
+            self.editor_check_disk();
+        }
     }
 
     pub fn drain(&mut self) {
@@ -539,6 +608,9 @@ impl App {
         }
         if git::log_seq() != self.out.built_seq {
             self.rebuild_output();
+        }
+        if self.editor.as_ref().is_some_and(|e| e.hl_pending) {
+            self.dirty = true;
         }
     }
 
@@ -604,7 +676,13 @@ impl App {
         self.diff.loading = true;
         let (path, tx, generation) = (r.path.clone(), self.tx.clone(), self.diff_generation);
         std::thread::spawn(move || {
-            let result = git::load_diff(&path, &target).map(|s| parse_diff(&s)).map_err(|e| e.to_string());
+            let result = git::load_diff(&path, &target)
+                .map(|s| {
+                    let mut lines = parse_diff(&s);
+                    highlight_diff(target.path(), &mut lines);
+                    lines
+                })
+                .map_err(|e| e.to_string());
             let _ = tx.send(Msg::Diff { generation, result });
         });
     }
@@ -681,6 +759,9 @@ impl App {
                         if r_is_active(i, self.active) && self.repos[i].log_stale && !self.repos[i].log_pending {
                             self.request_log(i);
                         }
+                        if changed && self.editor.as_ref().map(|e| e.repo) == Some(repo) {
+                            self.request_base();
+                        }
                         if changed && i == self.active {
                             self.clamp_scm();
                             self.refresh_diff();
@@ -741,6 +822,52 @@ impl App {
                     }
                 }
             }
+            Msg::EditorBase { repo, path, generation, base, src } => {
+                if generation != self.base_generation {
+                    return;
+                }
+                if let Some(e) = self.editor.as_mut().filter(|e| e.repo == repo && e.path == path) {
+                    let first = e.base.is_none();
+                    if let Some(text) = src {
+                        e.set_text(text);
+                    }
+                    e.set_base(base);
+                    if first {
+                        e.center();
+                    }
+                }
+            }
+            Msg::UpdateCheck { manual, result } => match result {
+                Ok(Some(r)) => {
+                    self.update = Some(r.clone());
+                    if manual {
+                        self.update_dialog();
+                    } else {
+                        self.toast(format!("anygit {} is available: press U to update", r.version), false);
+                    }
+                }
+                Ok(None) if manual => self.toast(format!("anygit {} is up to date", crate::update::current_version()), false),
+                Err(e) if manual => self.toast(format!("Update check failed: {e}"), true),
+                _ => {}
+            },
+            Msg::UpdateDone(result) => {
+                self.update_running = false;
+                match result {
+                    Ok(path) => {
+                        let v = self.update.take().map(|r| r.version).unwrap_or_default();
+                        let msg = format!("anygit {v} was installed to {}.\nRestart now to use it? (Unsaved editor changes are asked about first.)", path.display());
+                        self.dialog = Some(Dialog::new("Update installed", msg).ok("Restart", |app, _| {
+                            app.restart = true;
+                            app.quit();
+                        }));
+                    }
+                    Err(e) => {
+                        let mut d = Dialog::info("Update failed", e);
+                        d.ok_label = "Close".into();
+                        self.dialog = Some(d);
+                    }
+                }
+            }
             Msg::OpDone { repo, label, result, after } => {
                 let Some(i) = self.idx(repo) else { return };
                 let r = &mut self.repos[i];
@@ -762,6 +889,9 @@ impl App {
                         d.cancel_label = "Close".into();
                         self.dialog = Some(d);
                     }
+                }
+                if after == After::ReloadBase {
+                    self.request_base();
                 }
                 self.repos[i].last_status = None;
                 self.repos[i].status_pending = false;
@@ -1005,16 +1135,14 @@ impl App {
         let Some(d) = &r.view.details else { return };
         let Some(f) = d.files.get(k).cloned() else { return };
         r.view.detail_sel = Some(k);
-        self.bottom = Bottom::Changes;
-        let Some(r) = self.repos.get_mut(i) else { return };
-        let Some(d) = &r.view.details else { return };
         let target = if d.id == UNCOMMITTED {
             DiffTarget::Uncommitted { path: f.path.clone(), untracked: f.code == 'U' }
         } else {
             DiffTarget::Revs { base: d.base.clone(), rev: d.id.clone(), path: f.path.clone(), orig: f.orig.clone() }
         };
         let title = if d.id == UNCOMMITTED { format!("{} (Uncommitted)", f.path) } else { format!("{} ({})", f.path, short(&d.id)) };
-        self.open_diff(i, target, title);
+        self.bottom = Bottom::Changes;
+        self.show_file(i, target, f.code, title, None);
     }
 
     /// Rows of the changed-files list in the expanded commit (tree or list).
@@ -1155,12 +1283,15 @@ impl App {
         }
     }
 
+    /// Show a Source Control file in the file view (without moving the focus).
     pub fn open_scm_diff(&mut self, row: &ScmRow) {
         let Some((g, f)) = self.scm_entry(row) else { return };
         self.bottom = Bottom::Changes;
         let staged = g == Group::Staged;
         let title = format!("{} ({})", f.path, if staged { "Index" } else if f.code == 'U' { "Untracked" } else { "Working Tree" });
-        self.open_diff(self.active, DiffTarget::Working { path: f.path, staged, untracked: f.code == 'U' }, title);
+        let target = DiffTarget::Working { path: f.path.clone(), staged, untracked: f.code == 'U' };
+        let code = if g == Group::Merge { '!' } else { f.code };
+        self.show_file(self.active, target, code, title, None);
     }
 
     fn scm_select(&mut self, sel: usize) {
@@ -1435,12 +1566,15 @@ impl App {
                 let path = f.path.clone();
                 let abs = self.repo().map(|r| r.path.join(&f.path)).unwrap_or_default();
                 let (dir, id) = self.repo().map(|r| (r.path.clone(), r.id)).unwrap_or_default();
-                let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
+                let deleted = f.code == 'D';
+                let r6 = row.clone();
                 let mut items = vec![
                     item("Open Changes", move |app| app.open_scm_diff(&r0)),
-                    item("Open File", move |app| {
-                        app.foreground = Some(Foreground { dir, program: editor, args: vec![abs.to_string_lossy().into_owned()], pause: false, repo: id })
-                    }),
+                    MenuItem { hint: "e".into(), ..item("Open and Focus", move |app| {
+                        app.open_scm_diff(&r6);
+                        app.focus_editor();
+                    }) },
+                    MenuItem { enabled: !deleted, ..item("Open in External Editor", move |app| app.open_external(dir, id, abs, 1, 1)) },
                     MenuItem::sep(),
                 ];
                 match g {
@@ -1986,6 +2120,22 @@ impl App {
             }
             return;
         }
+        if self.editor_focused() && self.menu.is_none() {
+            if let Some(e) = self.editor.as_mut() {
+                match e.find.as_mut() {
+                    Some(f) => {
+                        f.insert_str(&s.replace('\n', " "));
+                        e.find_query = f.text();
+                        e.find_next(true, true);
+                    }
+                    None => {
+                        e.insert_text(s);
+                        e.ensure_visible();
+                    }
+                }
+            }
+            return;
+        }
         match self.editing {
             Editing::Message => {
                 if let Some(r) = self.repo_mut() {
@@ -2016,13 +2166,15 @@ impl App {
             self.help = false;
             return;
         }
+        if self.editor_focused() && self.mode == Mode::Normal && !self.editor_global_key(&k) {
+            return self.editor_key(k);
+        }
         if ctrl && k.code == KeyCode::Char('c') {
             if self.editing == Editing::Message {
                 self.editing = Editing::None;
                 return;
             }
-            self.should_quit = true;
-            return;
+            return self.quit();
         }
         if self.mode == Mode::Resize {
             return self.resize_key(k);
@@ -2072,7 +2224,7 @@ impl App {
         }
 
         match k.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => self.quit(),
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char(c @ '1'..='5') => self.goto_section(c as u8 - b'0'),
             KeyCode::Char('m') | KeyCode::Char('.') | KeyCode::Menu if self.focus != Pane::Diff => self.context_menu(),
@@ -2108,6 +2260,13 @@ impl App {
                 }
             }
             KeyCode::Char('T') => self.theme_menu(self.areas.main.x + 2, self.areas.main.y + 1),
+            KeyCode::Char('U') => match self.update {
+                Some(_) => self.update_dialog(),
+                None => {
+                    self.toast("Checking for updates…", false);
+                    self.check_updates(true);
+                }
+            },
             KeyCode::Char('/') => self.open_find(),
             KeyCode::Char('n') if self.focus == Pane::Graph => self.find_update(true, 1),
             KeyCode::Char('N') if self.focus == Pane::Graph => self.find_update(true, -1),
@@ -2116,6 +2275,7 @@ impl App {
                 Pane::Scm => self.scm_key(k),
                 Pane::Graph => self.graph_key(k),
                 Pane::Diff if self.bottom == Bottom::Output => self.output_key(k),
+                Pane::Diff if self.show_editor() => {}
                 Pane::Diff => self.diff_key(k),
             },
         }
@@ -2223,6 +2383,20 @@ impl App {
             KeyCode::Char('s') if ctrl => self.commit(false, None),
             KeyCode::Enter if ctrl => self.commit(false, None),
             KeyCode::Char('c') => self.press_primary(),
+            KeyCode::Char('e') | KeyCode::Enter if !ctrl && matches!(cur, Some(ScmRow::File(..))) => {
+                if let Some(row) = cur {
+                    self.open_scm_diff(&row);
+                    self.focus_editor();
+                }
+            }
+            KeyCode::Char('E') => {
+                if let Some(row @ ScmRow::File(..)) = cur {
+                    if let (Some((_, f)), Some(r)) = (self.scm_entry(&row), self.repo()) {
+                        let (dir, id, abs) = (r.path.clone(), r.id, r.path.join(&f.path));
+                        self.open_external(dir, id, abs, 1, 1);
+                    }
+                }
+            }
             KeyCode::Char('a') => self.scm_group_action(Group::Changes, ScmBtn::Stage),
             KeyCode::Char('u') => self.scm_group_action(Group::Staged, ScmBtn::Unstage),
             KeyCode::Enter => match cur {
@@ -2448,6 +2622,9 @@ impl App {
     }
 
     fn diff_key(&mut self, k: KeyEvent) {
+        if matches!(k.code, KeyCode::Char('e') | KeyCode::Enter | KeyCode::Char('x')) {
+            return self.edit_from_diff();
+        }
         let page = (self.areas.diff_body.height as usize).max(2) - 1;
         let n = self.diff.lines.len();
         let d = &mut self.diff;
@@ -2800,7 +2977,7 @@ impl App {
                 self.editing = Editing::None;
                 self.context_menu();
             }
-            10 => self.should_quit = true,
+            10 => self.quit(),
             _ => return false,
         }
         true
@@ -2852,6 +3029,7 @@ impl App {
                 self.left_click(x, y, dbl);
             }
             MouseEventKind::Down(MouseButton::Right) => self.right_click(x, y),
+            MouseEventKind::Drag(MouseButton::Left) if self.editor_drag => self.editor_mouse(x, y, true, false),
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(s) = self.drag {
                     let a = self.areas.main;
@@ -2864,6 +3042,7 @@ impl App {
                 }
             }
             MouseEventKind::Up(_) => {
+                self.editor_drag = false;
                 if let Some(Split::Col(_)) = self.drag.take() {
                     self.save_columns();
                 }
@@ -2918,6 +3097,11 @@ impl App {
                     self.out.follow = false;
                 }
                 self.out.scroll = add(self.out.scroll, self.out.lines.len().saturating_sub(1));
+            }
+            Some(Pane::Diff) if self.show_editor() => {
+                if let Some(e) = self.editor.as_mut() {
+                    e.scroll_by(d as isize);
+                }
             }
             Some(Pane::Diff) => {
                 self.diff.scroll = add(self.diff.scroll, self.diff.lines.len().saturating_sub(dl.min(self.diff.lines.len())));
@@ -3071,6 +3255,12 @@ impl App {
             }
             Hit::BottomTab(b) => self.set_bottom(b),
             Hit::Out(b) => self.out_button(b),
+            Hit::EditorText => self.editor_mouse(x, y, false, dbl),
+            Hit::EditorInline => self.editor_toggle_inline(),
+            Hit::EditorFold => self.editor_toggle_fold(),
+            Hit::EditorPatch => self.toggle_patch_view(),
+            Hit::EditorHunk(a) => self.editor_hunk_action(a),
+            Hit::Update => self.update_dialog(),
             _ => {}
         }
     }
@@ -3111,6 +3301,18 @@ impl App {
                 self.ref_menu(i, ri, mx, my);
             }
             Some(Hit::CommitBtn) | Some(Hit::CommitDrop) | Some(Hit::MsgBox) => self.commit_dropdown(mx, my),
+            Some(Hit::EditorText) => {
+                if let Some(e) = self.editor.as_ref() {
+                    let t = self.areas.editor_text;
+                    let p = e.pos_at(x.saturating_sub(t.x) as usize, y.saturating_sub(t.y) as usize);
+                    if e.selection().is_none() {
+                        if let Some(e) = self.editor.as_mut() {
+                            e.move_to(p, false);
+                        }
+                    }
+                }
+                self.editor_menu(mx, my);
+            }
             _ => {}
         }
     }
@@ -3368,6 +3570,33 @@ fn uncommitted_details(st: &Status) -> Details {
     }
 }
 
+/// Syntax-highlight a one-file diff: the old side (context + deleted) and the new
+/// side (context + added) are separate streams, restarted at every hunk.
+pub fn highlight_diff(path: &str, lines: &mut [DiffLine]) {
+    if lines.len() > 50_000 {
+        return;
+    }
+    let first = lines.iter().find(|l| matches!(l.kind, DiffKind::Ctx | DiffKind::Add)).map(|l| l.text.as_str()).unwrap_or("");
+    let Some(syn) = crate::syntax::detect(path, first) else { return };
+    let mut old = crate::syntax::Highlighter::new(syn);
+    let mut new = old.clone();
+    for l in lines.iter_mut() {
+        match l.kind {
+            DiffKind::Hunk => {
+                old = crate::syntax::Highlighter::new(syn);
+                new = old.clone();
+            }
+            DiffKind::Add => l.spans = new.line(&l.text),
+            DiffKind::Del => l.spans = old.line(&l.text),
+            DiffKind::Ctx => {
+                l.spans = new.line(&l.text);
+                old.line(&l.text);
+            }
+            DiffKind::Meta => {}
+        }
+    }
+}
+
 pub fn parse_diff(s: &str) -> Vec<DiffLine> {
     let mut out = Vec::new();
     let (mut old, mut new) = (0u32, 0u32);
@@ -3382,26 +3611,871 @@ pub fn parse_diff(s: &str) -> Vec<DiffLine> {
             old = o.split(',').next().unwrap_or("0").parse().unwrap_or(0);
             new = n.split(',').next().unwrap_or("0").parse().unwrap_or(0);
             in_hunk = true;
-            out.push(DiffLine { kind: DiffKind::Hunk, old: None, new: None, text: line.to_string() });
+            out.push(DiffLine { kind: DiffKind::Hunk, old: None, new: None, text: line.to_string(), spans: vec![] });
         } else if line.starts_with("diff --git") {
             in_hunk = false;
-            out.push(DiffLine { kind: DiffKind::Meta, old: None, new: None, text: line.to_string() });
+            out.push(DiffLine { kind: DiffKind::Meta, old: None, new: None, text: line.to_string(), spans: vec![] });
         } else if !in_hunk {
-            out.push(DiffLine { kind: DiffKind::Meta, old: None, new: None, text: line.to_string() });
+            out.push(DiffLine { kind: DiffKind::Meta, old: None, new: None, text: line.to_string(), spans: vec![] });
         } else if let Some(t) = line.strip_prefix('+') {
-            out.push(DiffLine { kind: DiffKind::Add, old: None, new: Some(new), text: t.to_string() });
+            out.push(DiffLine { kind: DiffKind::Add, old: None, new: Some(new), text: t.to_string(), spans: vec![] });
             new += 1;
         } else if let Some(t) = line.strip_prefix('-') {
-            out.push(DiffLine { kind: DiffKind::Del, old: Some(old), new: None, text: t.to_string() });
+            out.push(DiffLine { kind: DiffKind::Del, old: Some(old), new: None, text: t.to_string(), spans: vec![] });
             old += 1;
         } else if line.starts_with('\\') {
-            out.push(DiffLine { kind: DiffKind::Meta, old: None, new: None, text: line.to_string() });
+            out.push(DiffLine { kind: DiffKind::Meta, old: None, new: None, text: line.to_string(), spans: vec![] });
         } else {
             let t = line.strip_prefix(' ').unwrap_or(line);
-            out.push(DiffLine { kind: DiffKind::Ctx, old: Some(old), new: Some(new), text: t.to_string() });
+            out.push(DiffLine { kind: DiffKind::Ctx, old: Some(old), new: Some(new), text: t.to_string(), spans: vec![] });
             old += 1;
             new += 1;
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// File view (built-in editor)
+// ---------------------------------------------------------------------------
+
+/// The file view of a change: the version shown and the one it is compared with.
+/// `code` is the status letter ('D' deleted, '!' conflict).
+fn doc_for(t: &DiffTarget, code: char) -> Doc {
+    let gone = code == 'D';
+    match t {
+        DiffTarget::Working { path, staged: false, .. } => Doc::new(path, if gone { Rev::Empty } else { Rev::Work }, if code == '!' { Rev::Head } else { Rev::Index }),
+        DiffTarget::Working { path, staged: true, .. } => Doc::new(path, if gone { Rev::Empty } else { Rev::Index }, Rev::Head),
+        DiffTarget::Uncommitted { path, .. } => Doc::new(path, if gone { Rev::Empty } else { Rev::Work }, Rev::Head),
+        DiffTarget::Revs { base, rev, path, orig } => Doc {
+            path: path.clone(),
+            src: if gone { Rev::Empty } else { Rev::Commit(rev.clone()) },
+            base: base.clone().map(Rev::Commit).unwrap_or(Rev::Empty),
+            base_path: orig.clone().unwrap_or_else(|| path.clone()),
+        },
+    }
+}
+
+/// What can be done to a change in this view.
+pub fn hunk_actions(e: &Editor) -> &'static [HunkAct] {
+    match (&e.src, &e.base_rev) {
+        (Rev::Work, Rev::Index) => &[HunkAct::Stage, HunkAct::Revert],
+        (Rev::Work, _) => &[HunkAct::Revert],
+        (Rev::Index, Rev::Head) => &[HunkAct::Unstage],
+        _ => &[],
+    }
+}
+
+type Then = std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce(&mut App)>>>>;
+
+impl App {
+    /// The file view is on screen (not the patch view).
+    pub fn show_editor(&self) -> bool {
+        self.editor.is_some() && !self.patch_view
+    }
+
+    /// Keystrokes go to the file view.
+    pub fn editor_focused(&self) -> bool {
+        self.show_editor() && self.focus == Pane::Diff && self.bottom == Bottom::Changes
+    }
+
+    /// Keys that keep their global meaning while the file view has the focus.
+    fn editor_global_key(&self, k: &KeyEvent) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        // Read-only views leave plain letters to the app (1-5, q, ?, [ ] …).
+        if let Some(e) = self.editor.as_ref().filter(|e| e.readonly() && e.find.is_none()) {
+            if let KeyCode::Char(c) = k.code {
+                if !ctrl && !alt {
+                    return !"jkgG/ex ".contains(c);
+                }
+            }
+            let _ = e;
+        }
+        match k.code {
+            KeyCode::F(3) | KeyCode::F(9) => false,
+            KeyCode::F(_) => true,
+            KeyCode::Char('n') if ctrl => true,
+            KeyCode::Char('1'..='5' | 'h' | 'j' | 'k' | 'l' | '=' | '+' | '-' | 'f') if alt => true,
+            KeyCode::Left | KeyCode::Right if alt => true,
+            _ => false,
+        }
+    }
+
+    /// Show a change in the file view (and keep the patch view in step). Files
+    /// that are not text stay in the patch view.
+    pub fn show_file(&mut self, i: usize, target: DiffTarget, code: char, title: String, line: Option<usize>) {
+        self.open_diff(i, target.clone(), title);
+        let doc = doc_for(&target, code);
+        self.open_doc(i, doc, line);
+    }
+
+    /// Open a version of a file in the file view, at `line` (0-based) or at its
+    /// first change. Unsaved edits of the file shown before are kept aside.
+    fn open_doc(&mut self, i: usize, doc: Doc, line: Option<usize>) -> bool {
+        let Some(r) = self.repos.get(i) else { return false };
+        let (id, root) = (r.id, r.path.clone());
+        if let Some(e) = self.editor.as_mut().filter(|e| e.repo == id && e.path == doc.path && e.src == doc.src) {
+            let rebase = e.base_rev != doc.base || e.base_path != doc.base_path;
+            if rebase {
+                e.base_rev = doc.base;
+                e.base_path = doc.base_path;
+                e.land = Some(true);
+            }
+            if let Some(l) = line {
+                e.goto_line(l);
+            }
+            if rebase {
+                self.request_base();
+            }
+            return true;
+        }
+        self.park_editor();
+        let parked = self.parked.iter().position(|e| e.repo == id && e.path == doc.path && doc.src == Rev::Work);
+        let res = match parked {
+            Some(k) => {
+                let mut e = self.parked.remove(k);
+                e.base_rev = doc.base;
+                e.base_path = doc.base_path;
+                Ok(e)
+            }
+            None => Editor::open(id, root, doc),
+        };
+        match res {
+            Ok(mut e) => {
+                match line {
+                    Some(l) => e.goto_line(l),
+                    None if parked.is_none() => e.land = Some(true),
+                    None => {}
+                }
+                self.editor = Some(e);
+                self.editor_drag = false;
+                self.request_base();
+                true
+            }
+            // Binary or unreadable: the patch view shows it.
+            Err(_) => false,
+        }
+    }
+
+    /// Put the current buffer aside if it has unsaved edits (else drop it).
+    fn park_editor(&mut self) {
+        if let Some(e) = self.editor.take() {
+            if e.modified() {
+                self.parked.push(e);
+            }
+        }
+    }
+
+    /// Unsaved working-tree buffer of `path` in repository `repo`.
+    pub fn unsaved(&self, repo: u64, path: &str) -> bool {
+        self.parked.iter().chain(self.editor.iter()).any(|e| e.repo == repo && e.path == path && e.modified())
+    }
+
+    /// Move the keyboard focus to the file view.
+    pub fn focus_editor(&mut self) {
+        if self.focus != Pane::Diff {
+            self.editor_back = self.focus;
+        }
+        self.bottom = Bottom::Changes;
+        self.editing = Editing::None;
+        self.set_focus(Pane::Diff);
+    }
+
+    /// Select a file in the Source Control list (without opening it).
+    fn scm_reveal(&mut self, path: &str) {
+        let rows = self.scm_rows();
+        let Some(k) = rows.iter().position(|r| matches!(r, ScmRow::File(..)) && self.scm_entry(r).is_some_and(|(_, f)| f.path == path)) else { return };
+        if let Some(r) = self.repo_mut() {
+            r.scm.sel = k;
+        }
+        self.ensure_scm_visible();
+    }
+
+    /// Load the base version of the open file in the background (and the index
+    /// version when that is what the view shows).
+    fn request_base(&mut self) {
+        let Some(e) = &self.editor else { return };
+        self.base_generation += 1;
+        let (repo, path, generation, tx) = (e.repo, e.path.clone(), self.base_generation, self.tx.clone());
+        let Some(root) = self.idx(repo).map(|i| self.repos[i].path.clone()) else { return };
+        let base_spec = e.base_rev.spec(&e.base_path);
+        let src_spec = if e.src == Rev::Index { Rev::Index.spec(&path) } else { None };
+        std::thread::spawn(move || {
+            let base = base_spec.and_then(|s| git::show_blob(&root, &s).ok().flatten());
+            let src = src_spec.map(|s| git::show_blob(&root, &s).ok().flatten().unwrap_or_default());
+            let _ = tx.send(Msg::EditorBase { repo, path, generation, base, src });
+        });
+    }
+
+    /// Switch between the file view and the patch view, at the same place.
+    fn toggle_patch_view(&mut self) {
+        if self.patch_view {
+            return self.edit_from_diff();
+        }
+        if self.editor.is_none() {
+            return;
+        }
+        self.patch_view = true;
+        // Scroll the patch to the line under the cursor.
+        let row = self.editor.as_ref().map(|e| e.row + 1).unwrap_or(1) as u32;
+        if let Some(p) = self.diff.lines.iter().position(|l| l.new.is_some_and(|n| n >= row)) {
+            self.diff.scroll = p.saturating_sub(3);
+        }
+    }
+
+    /// Back from the patch view to the file view, at the line at the top of the patch.
+    fn edit_from_diff(&mut self) {
+        if self.editor.is_none() {
+            return self.toast("This file cannot be shown as text", true);
+        }
+        self.patch_view = false;
+        let line = self.diff.lines.iter().skip(self.diff.scroll).find_map(|l| l.new).map(|n| n.saturating_sub(1) as usize);
+        if let (Some(e), Some(l)) = (self.editor.as_mut(), line) {
+            e.goto_line(l);
+        }
+    }
+
+    /// Run the configured external editor (`editor` in config.toml, $VISUAL, $EDITOR) at a line.
+    pub fn open_external(&mut self, dir: PathBuf, repo: u64, abs: PathBuf, line: usize, col: usize) {
+        let cmd = crate::theme::config_get("editor")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .or_else(|| std::env::var("VISUAL").ok())
+            .or_else(|| std::env::var("EDITOR").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "vi".into());
+        let args = crate::editor::external_args(&cmd, &abs.to_string_lossy(), line, col);
+        self.foreground = Some(Foreground { dir, program: cmd, args, pause: false, repo });
+    }
+
+    /// Reload the file when it changed on disk (an AI agent or another editor wrote it).
+    fn editor_check_disk(&mut self) {
+        let Some(e) = self.editor.as_mut().filter(|e| !e.readonly()) else { return };
+        if !e.modified() && !e.abs().exists() {
+            // Deleted: show what was there.
+            e.src = Rev::Empty;
+            e.set_text(vec![]);
+            e.mtime = None;
+            return self.request_base();
+        }
+        if e.disk_changed || !e.changed_on_disk() {
+            return;
+        }
+        if e.modified() {
+            e.disk_changed = true;
+            let msg = format!("{} changed on disk; saving will overwrite it", e.path);
+            self.toast(msg, true);
+        } else {
+            let res = e.reload();
+            let path = e.path.clone();
+            match res {
+                Ok(()) => self.toast(format!("Reloaded {path} (changed on disk)"), false),
+                Err(err) => self.toast(err, true),
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn editor_save(&mut self) -> bool {
+        let Some(e) = self.editor.as_mut().filter(|e| !e.readonly()) else { return false };
+        match e.save() {
+            Ok(()) => {
+                let (repo, path) = (e.repo, e.path.clone());
+                self.toast(format!("Saved {path}"), false);
+                self.after_save(repo);
+                true
+            }
+            Err(err) => {
+                self.toast(err, true);
+                false
+            }
+        }
+    }
+
+    fn after_save(&mut self, repo: u64) {
+        if let Some(i) = self.idx(repo) {
+            self.repos[i].last_status = None;
+            self.request_status(i);
+        }
+        self.refresh_diff();
+    }
+
+    /// Save every buffer with unsaved edits. False if one failed.
+    fn save_all(&mut self) -> bool {
+        let mut repos = vec![];
+        let mut failed = None;
+        for e in self.parked.iter_mut().chain(self.editor.iter_mut()).filter(|e| e.modified()) {
+            match e.save() {
+                Ok(()) => repos.push(e.repo),
+                Err(err) => failed = Some(err),
+            }
+        }
+        self.parked.retain(|e| e.modified());
+        repos.dedup();
+        for r in repos {
+            self.after_save(r);
+        }
+        match failed {
+            Some(err) => {
+                self.toast(err, true);
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// Quit, asking first about unsaved edits.
+    pub fn quit(&mut self) {
+        let files: Vec<String> = self.parked.iter().chain(self.editor.iter()).filter(|e| e.modified()).map(|e| e.path.clone()).collect();
+        if files.is_empty() {
+            self.should_quit = true;
+            return;
+        }
+        let title = match files.as_slice() {
+            [one] => format!("Save changes to {}?", one.rsplit('/').next().unwrap_or(one)),
+            many => format!("{} files have unsaved changes", many.len()),
+        };
+        let (x, y) = (self.areas.diff.x + 4, self.areas.diff.y + 2);
+        let items = vec![
+            item("Save All and Quit", |app| {
+                if app.save_all() {
+                    app.should_quit = true;
+                }
+            }),
+            item("Quit Without Saving", |app| app.should_quit = true),
+            item("Cancel", |app| app.restart = false),
+        ];
+        self.menu = Some(Menu::new(x, y, items).titled(title));
+    }
+
+    /// Ask what to do with unsaved edits of the current buffer, then run `then`.
+    fn confirm_editor_leave(&mut self, then: Box<dyn FnOnce(&mut App)>) {
+        let Some(e) = &self.editor else { return then(self) };
+        if !e.modified() {
+            return then(self);
+        }
+        let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_string();
+        let t: Then = std::rc::Rc::new(std::cell::RefCell::new(Some(then)));
+        let (t1, t2) = (t.clone(), t);
+        let (x, y) = (self.areas.diff.x + 4, self.areas.diff.y + 2);
+        let items = vec![
+            item("Save", move |app| {
+                if app.editor_save() {
+                    if let Some(f) = t1.borrow_mut().take() {
+                        f(app)
+                    }
+                }
+            }),
+            item("Don't Save", move |app| {
+                app.editor = None;
+                if let Some(f) = t2.borrow_mut().take() {
+                    f(app)
+                }
+            }),
+            item("Cancel", |_| {}),
+        ];
+        self.menu = Some(Menu::new(x, y, items).titled(format!("Save changes to {name}?")));
+    }
+
+    /// Close the file view (the patch view shows the change again).
+    pub fn close_editor(&mut self) {
+        self.confirm_editor_leave(Box::new(|app| {
+            app.editor = None;
+            app.editor_drag = false;
+            app.set_focus(app.editor_back);
+        }));
+    }
+
+    /// Changed files of every repository left to review: conflicts and unstaged
+    /// changes (staged files count as accepted).
+    fn review_files(&self) -> Vec<(usize, String, char)> {
+        let mut out = vec![];
+        for (i, r) in self.repos.iter().enumerate() {
+            let Some(st) = &r.status else { continue };
+            out.extend(st.conflicts.iter().map(|f| (i, f.path.clone(), '!')));
+            out.extend(st.unstaged.iter().filter(|f| !st.conflicts.iter().any(|c| c.path == f.path)).map(|f| (i, f.path.clone(), f.code)));
+        }
+        out
+    }
+
+    /// Next/previous change; past the last one, the next changed file (in any repository).
+    pub fn editor_next_change(&mut self, forward: bool) {
+        let Some(e) = self.editor.as_mut() else { return };
+        if let Some(r) = e.next_change(forward) {
+            e.goto_line(r);
+            return;
+        }
+        let (repo, path) = (e.repo, e.path.clone());
+        let files = self.review_files();
+        if files.is_empty() {
+            return self.toast("No changes left to review", false);
+        }
+        let cur = files.iter().position(|(i, p, _)| self.repos[*i].id == repo && *p == path);
+        let n = files.len();
+        let k = match (cur, forward) {
+            (Some(c), true) => (c + 1) % n,
+            (Some(c), false) => (c + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        if cur == Some(k) {
+            return self.toast("No more changes", false);
+        }
+        let (i, p, code) = files[k].clone();
+        let label = format!("{} · {}", self.repos[i].name, p);
+        if self.active != i {
+            self.set_active(i);
+        }
+        let target = DiffTarget::Working { path: p.clone(), staged: false, untracked: code == 'U' };
+        self.show_file(i, target, code, format!("{p} (Working Tree)"), None);
+        self.scm_reveal(&p);
+        // Land on the first (or last) change of the new file once its base is loaded.
+        if let Some(e) = self.editor.as_mut().filter(|e| e.repo == self.repos[i].id && e.path == p) {
+            if e.base.is_none() {
+                e.land = Some(forward);
+            }
+        }
+        self.focus_editor();
+        self.toast(format!("{} {label}", if forward { "▶" } else { "◀" }), false);
+    }
+
+    /// Stage, unstage or revert the change under the cursor.
+    fn editor_hunk_action(&mut self, act: HunkAct) {
+        let Some(i) = self.editor.as_ref().and_then(|e| self.idx(e.repo)) else { return };
+        let Some(e) = self.editor.as_mut() else { return };
+        if e.base.is_none() {
+            return;
+        }
+        let Some(k) = e.hunk_at(e.row) else { return self.toast("No change at the cursor", true) };
+        if !hunk_actions(e).contains(&act) {
+            let what = match act {
+                HunkAct::Stage => "Only unstaged changes of the working tree can be staged",
+                HunkAct::Unstage => "Only staged changes (the Staged Changes list) can be unstaged",
+                HunkAct::Revert => "This version is read-only",
+            };
+            return self.toast(what, true);
+        }
+        let path = e.path.clone();
+        match act {
+            HunkAct::Revert => {
+                e.revert_hunk(k);
+                e.ensure_visible();
+                self.toast("Change reverted (Ctrl+Z to undo, Ctrl+S to save)", false);
+            }
+            HunkAct::Stage => {
+                // The whole file when this is its only change and it is saved.
+                let text = if e.hunks.len() == 1 && !e.modified() { None } else { e.base_with_hunk(k) };
+                if let Some(r) = e.hunks.get(k + 1).map(|h| h.new_start) {
+                    e.goto_line(r);
+                }
+                self.write_index(i, "Stage Change", path, text, false);
+            }
+            HunkAct::Unstage => {
+                let text = if e.hunks.len() == 1 { None } else { e.buffer_without_hunk(k) };
+                self.write_index(i, "Unstage Change", path, text, true);
+            }
+        }
+    }
+
+    /// Put `text` in the index as `path`. Without text: stage (or unstage) the whole file.
+    fn write_index(&mut self, i: usize, label: &str, path: String, text: Option<String>, unstage: bool) {
+        let Some(r) = self.repos.get_mut(i) else { return };
+        r.busy.push(label.to_string());
+        let (id, dir, tx, label) = (r.id, r.path.clone(), self.tx.clone(), label.to_string());
+        std::thread::spawn(move || {
+            git::mark_user_thread();
+            let result = (|| -> anyhow::Result<String> {
+                let Some(text) = text else {
+                    let args: &[&str] = if unstage { &["reset", "-q", "--", &path] } else { &["add", "--", &path] };
+                    return git::run(&dir, args);
+                };
+                let staged = git::run(&dir, &["ls-files", "-s", "--", &path])?;
+                let mode = staged.split_whitespace().next().map(str::to_string).unwrap_or_else(|| {
+                    use std::os::unix::fs::PermissionsExt;
+                    let exec = std::fs::metadata(dir.join(&path)).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false);
+                    if exec { "100755" } else { "100644" }.to_string()
+                });
+                let sha = git::run_codes(&dir, &["hash-object", "-w", "--stdin"], Some(&text), &[0])?;
+                git::run(&dir, &["update-index", "--add", "--cacheinfo", &format!("{mode},{},{path}", sha.trim())])
+            })();
+            let _ = tx.send(Msg::OpDone { repo: id, label, result: result.map_err(|e| e.to_string()), after: After::ReloadBase });
+        });
+        self.dirty = true;
+    }
+
+    fn editor_toggle_inline(&mut self) {
+        if let Some(e) = self.editor.as_mut() {
+            e.inline = !e.inline;
+            e.refresh_diff_now();
+            e.ensure_visible();
+        }
+    }
+
+    fn editor_toggle_fold(&mut self) {
+        if let Some(e) = self.editor.as_mut() {
+            let on = !e.fold;
+            e.set_fold(on);
+            e.ensure_visible();
+        }
+    }
+
+    fn editor_copy(&mut self, cut: bool) {
+        let Some(e) = self.editor.as_mut() else { return };
+        let cut = cut && !e.readonly();
+        let text = match e.selected_text() {
+            Some(t) => {
+                if cut {
+                    e.insert_text("");
+                }
+                t
+            }
+            None if cut => e.cut_lines(),
+            None => format!("{}\n", e.lines[e.row]),
+        };
+        crate::copy_to_clipboard(&text);
+        self.clipboard = text;
+    }
+
+    fn goto_line_dialog(&mut self) {
+        let Some(e) = &self.editor else { return };
+        let msg = format!("Line number (1–{}):", e.lines.len());
+        self.dialog = Some(Dialog::new("Go to Line", msg).text("Line", "", "e.g. 42").ok("Go", |app, d| {
+            if let (Ok(n), Some(e)) = (d.get_text(0).parse::<usize>(), app.editor.as_mut()) {
+                e.goto_line(n.saturating_sub(1));
+            }
+        }));
+    }
+
+    /// Open the working-tree version of the file shown (from a read-only view).
+    fn edit_working_copy(&mut self) {
+        let Some(e) = &self.editor else { return };
+        let (repo, path, row) = (e.repo, e.path.clone(), e.row);
+        let Some(i) = self.idx(repo) else { return };
+        if !self.repos[i].path.join(&path).is_file() {
+            return self.toast(format!("{path} is not in the working tree"), true);
+        }
+        let target = DiffTarget::Working { path: path.clone(), staged: false, untracked: false };
+        self.show_file(i, target, 'M', format!("{path} (Working Tree)"), Some(row));
+    }
+
+    pub fn editor_menu(&mut self, x: u16, y: u16) {
+        let Some(e) = &self.editor else { return };
+        let ro = e.readonly();
+        let has_sel = e.selection().is_some();
+        let on_change = e.base.is_some() && e.hunks.iter().any(|h| (h.new_start..=h.new_start + h.new_len).contains(&e.row));
+        let acts = hunk_actions(e);
+        let (inline, fold) = (e.inline, e.fold);
+        let (abs, line, col, repo) = (e.abs(), e.row + 1, e.col + 1, e.repo);
+        let dir = self.idx(repo).map(|i| self.repos[i].path.clone()).unwrap_or_default();
+        let hint = |m: MenuItem, h: &str| MenuItem { hint: h.into(), ..m };
+        let mut items = vec![];
+        if !ro {
+            items.push(hint(item("Save", |app| { app.editor_save(); }), "Ctrl+S"));
+            items.push(MenuItem::sep());
+            items.push(MenuItem { enabled: has_sel, ..hint(item("Cut", |app| app.editor_copy(true)), "Ctrl+X") });
+        }
+        items.push(hint(item("Copy", |app| app.editor_copy(false)), "Ctrl+C"));
+        if !ro {
+            items.push(MenuItem { enabled: !self.clipboard.is_empty(), ..hint(item("Paste", |app| {
+                let t = app.clipboard.clone();
+                if let Some(e) = app.editor.as_mut() { e.insert_text(&t); }
+            }), "Ctrl+V") });
+        }
+        items.push(hint(item("Select All", |app| { if let Some(e) = app.editor.as_mut() { e.select_all(); } }), "Ctrl+A"));
+        items.push(MenuItem::sep());
+        items.push(hint(item("Next Change", |app| app.editor_next_change(true)), "Alt+N"));
+        items.push(hint(item("Previous Change", |app| app.editor_next_change(false)), "Alt+P"));
+        for a in acts {
+            let (label, key) = match a {
+                HunkAct::Stage => ("Stage This Change", "Alt+S"),
+                HunkAct::Unstage => ("Unstage This Change", "Alt+U"),
+                HunkAct::Revert => ("Revert This Change", "Alt+R"),
+            };
+            let a = *a;
+            items.push(MenuItem { enabled: on_change, ..hint(item(label, move |app| app.editor_hunk_action(a)), key) });
+        }
+        items.push(MenuItem { checked: Some(inline), ..hint(item("Inline Diff", |app| app.editor_toggle_inline()), "Alt+D") });
+        items.push(MenuItem { checked: Some(fold), ..hint(item("Collapse Unchanged Regions", |app| app.editor_toggle_fold()), "Alt+C") });
+        items.push(hint(item("Show as Patch", |app| app.toggle_patch_view()), "Alt+X"));
+        items.push(MenuItem::sep());
+        items.push(hint(item("Find…", |app| app.editor_open_find()), "Ctrl+F"));
+        items.push(hint(item("Go to Line…", |app| app.goto_line_dialog()), "Ctrl+G"));
+        if ro {
+            items.push(hint(item("Edit Working Copy", |app| app.edit_working_copy()), "e"));
+        } else {
+            items.push(hint(item("Open in External Editor", move |app| app.open_external(dir, repo, abs, line, col)), "Ctrl+O"));
+        }
+        items.push(MenuItem::sep());
+        items.push(hint(item("Close", |app| app.close_editor()), "Ctrl+W"));
+        self.menu = Some(Menu::new(x, y, items));
+    }
+
+    fn editor_open_find(&mut self) {
+        let Some(e) = self.editor.as_mut() else { return };
+        let seed = e.selected_text().filter(|t| !t.contains('\n')).unwrap_or_else(|| e.find_query.clone());
+        e.find = Some(TextEdit::with_text(&seed, false));
+        e.find_query = seed;
+    }
+
+    /// Click (or drag) in the text area at screen cell (x, y).
+    fn editor_mouse(&mut self, x: u16, y: u16, drag: bool, dbl: bool) {
+        let t = self.areas.editor_text;
+        let Some(e) = self.editor.as_mut() else { return };
+        let (rx, ry) = (x.saturating_sub(t.x) as usize, y as isize - t.y as isize);
+        if drag {
+            // Dragging past the edges scrolls.
+            if ry < 0 {
+                e.scroll_by(-1);
+            } else if ry >= t.height as isize {
+                e.scroll_by(1);
+            }
+            let p = e.pos_at(rx, ry.clamp(0, t.height.saturating_sub(1) as isize) as usize);
+            e.move_to(p, true);
+            return;
+        }
+        if let Some(f) = &e.find {
+            e.find_query = f.text();
+        }
+        // A folded region opens on click.
+        if let Some(crate::editor::VRow::Fold(s, _)) = e.vrow_at(ry.max(0) as usize) {
+            e.unfold(s);
+            return;
+        }
+        let p = e.pos_at(rx, ry.max(0) as usize);
+        if x < t.x {
+            // Gutter: select the whole line.
+            e.move_to((p.0, 0), false);
+            e.move_to((p.0 + 1, 0), true);
+            if p.0 + 1 >= e.lines.len() {
+                e.end(true);
+            }
+            return;
+        }
+        e.move_to(p, false);
+        if dbl {
+            e.select_word();
+        } else {
+            self.editor_drag = true;
+        }
+    }
+
+    fn editor_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let Some(e) = self.editor.as_mut() else { return };
+
+        // Find bar
+        if let Some(f) = e.find.as_mut() {
+            match k.code {
+                KeyCode::Esc => e.find = None,
+                KeyCode::Enter | KeyCode::Down | KeyCode::F(3) if !shift => {
+                    if !e.find_next(true, false) {
+                        self.toast("No matches", true);
+                    }
+                }
+                KeyCode::Enter | KeyCode::Up | KeyCode::F(3) => {
+                    e.find_next(false, false);
+                }
+                _ => {
+                    if f.handle_key(&k) {
+                        e.find_query = f.text();
+                        let start = e.selection().map(|(s, _)| s).unwrap_or(e.cursor());
+                        e.move_to(start, false);
+                        e.find_next(true, true);
+                    }
+                }
+            }
+            return;
+        }
+
+        let page = e.view_h.max(2) as isize - 1;
+        let ro = e.readonly();
+        // Read-only views: browse with plain keys too.
+        let code = match k.code {
+            KeyCode::Char('j') if ro && !ctrl && !alt => KeyCode::Down,
+            KeyCode::Char('k') if ro && !ctrl && !alt => KeyCode::Up,
+            KeyCode::Char(' ') if ro && !ctrl && !alt => KeyCode::PageDown,
+            KeyCode::Char('/') if ro && !ctrl && !alt => return self.editor_open_find(),
+            KeyCode::Char('e') if ro && !ctrl && !alt => return self.edit_working_copy(),
+            KeyCode::Char('x') if ro && !ctrl && !alt => return self.toggle_patch_view(),
+            KeyCode::Char('g') if ro && !ctrl && !alt => {
+                e.move_to((0, 0), false);
+                e.ensure_visible();
+                return;
+            }
+            KeyCode::Char('G') if ro && !ctrl && !alt => {
+                let r = e.lines.len() - 1;
+                e.move_to((r, 0), false);
+                e.ensure_visible();
+                return;
+            }
+            c => c,
+        };
+        let edits = matches!(code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Backspace | KeyCode::Delete)
+            && !(ctrl && matches!(code, KeyCode::Char('c' | 'a' | 'f' | 'g' | 'l' | 'q' | 'w' | 'o' | 's')))
+            && !(alt && matches!(code, KeyCode::Char('n' | 'p' | 'r' | 'd' | 's' | 'u' | 'c' | 'x')));
+        if ro && (edits || (alt && matches!(code, KeyCode::Up | KeyCode::Down))) {
+            return self.toast("Read-only: press e to edit the working copy", false);
+        }
+        let mut scroll_only = false;
+        match code {
+            KeyCode::Char('s') if ctrl => {
+                self.editor_save();
+                return;
+            }
+            KeyCode::Char('z') | KeyCode::Char('Z') if ctrl && (shift || code == KeyCode::Char('Z')) => {
+                e.redo();
+            }
+            KeyCode::Char('z') if ctrl => {
+                if !e.undo() {
+                    self.toast("Nothing to undo", false);
+                }
+            }
+            KeyCode::Char('y') if ctrl => {
+                e.redo();
+            }
+            KeyCode::Char('c') if ctrl => return self.editor_copy(false),
+            KeyCode::Char('x') if ctrl => self.editor_copy(true),
+            KeyCode::Char('v') if ctrl => {
+                let t = self.clipboard.clone();
+                if t.is_empty() {
+                    self.toast("Paste with your terminal (Ctrl+Shift+V): anygit cannot read the system clipboard", false);
+                } else if let Some(e) = self.editor.as_mut() {
+                    e.insert_text(&t);
+                }
+            }
+            KeyCode::Char('a') if ctrl => e.select_all(),
+            KeyCode::Char('d') if ctrl => e.duplicate_line(),
+            KeyCode::Char('k') if ctrl => {
+                let t = e.cut_lines();
+                self.clipboard = t;
+            }
+            KeyCode::Char('f') if ctrl => return self.editor_open_find(),
+            KeyCode::Char('g') | KeyCode::Char('l') if ctrl => return self.goto_line_dialog(),
+            KeyCode::Char('o') if ctrl => {
+                if ro {
+                    return self.toast("Read-only: press e to edit the working copy", false);
+                }
+                let (abs, line, col, repo, modified) = (e.abs(), e.row + 1, e.col + 1, e.repo, e.modified());
+                let dir = self.idx(repo).map(|i| self.repos[i].path.clone()).unwrap_or_default();
+                if modified {
+                    return self.toast("Save first (Ctrl+S): the external editor reads the file on disk", true);
+                }
+                return self.open_external(dir, repo, abs, line, col);
+            }
+            KeyCode::Char('q') | KeyCode::Char('w') if ctrl => return self.close_editor(),
+            KeyCode::Char('h') | KeyCode::Backspace if ctrl || alt => e.delete_word_left(),
+            KeyCode::Delete if ctrl || alt => e.delete_word_right(),
+            KeyCode::Char('n') if alt => return self.editor_next_change(true),
+            KeyCode::Char('p') if alt => return self.editor_next_change(false),
+            KeyCode::Char('r') if alt => return self.editor_hunk_action(HunkAct::Revert),
+            KeyCode::Char('s') if alt => return self.editor_hunk_action(HunkAct::Stage),
+            KeyCode::Char('u') if alt => return self.editor_hunk_action(HunkAct::Unstage),
+            KeyCode::Char('d') if alt => return self.editor_toggle_inline(),
+            KeyCode::Char('c') if alt => return self.editor_toggle_fold(),
+            KeyCode::Char('x') if alt => return self.toggle_patch_view(),
+            KeyCode::Up if alt => e.move_lines(false),
+            KeyCode::Down if alt => e.move_lines(true),
+            KeyCode::Char(c) if !ctrl && !alt => e.type_char(c),
+            KeyCode::Enter if !ctrl && !alt => e.newline(),
+            KeyCode::Tab => e.tab(),
+            KeyCode::BackTab => e.indent_lines(false),
+            KeyCode::Backspace => e.backspace(),
+            KeyCode::Delete => e.delete(),
+            KeyCode::Left => e.left(shift, ctrl),
+            KeyCode::Right => e.right(shift, ctrl),
+            KeyCode::Up if ctrl => {
+                e.scroll_by(-1);
+                scroll_only = true;
+            }
+            KeyCode::Down if ctrl => {
+                e.scroll_by(1);
+                scroll_only = true;
+            }
+            KeyCode::Up => e.vertical(-1, shift),
+            KeyCode::Down => e.vertical(1, shift),
+            KeyCode::PageUp => {
+                e.scroll_by(-page);
+                e.vertical(-page, shift);
+            }
+            KeyCode::PageDown => {
+                e.scroll_by(page);
+                e.vertical(page, shift);
+            }
+            KeyCode::Home if ctrl => e.move_to((0, 0), shift),
+            KeyCode::End if ctrl => {
+                let r = e.lines.len() - 1;
+                let c = e.lines[r].chars().count();
+                e.move_to((r, c), shift);
+            }
+            KeyCode::Home => e.home(shift),
+            KeyCode::End => e.end(shift),
+            KeyCode::F(3) => {
+                if e.find_query.is_empty() {
+                    return self.editor_open_find();
+                }
+                e.find_next(!shift, false);
+            }
+            KeyCode::F(9) | KeyCode::Menu => {
+                let (x, y) = (self.areas.editor_text.x + 2, self.areas.editor_text.y + 1);
+                return self.editor_menu(x, y);
+            }
+            KeyCode::Esc => {
+                if e.anchor.is_some() {
+                    e.anchor = None;
+                } else {
+                    // Back to the list the file was opened from; the file stays on screen.
+                    let back = self.editor_back;
+                    return self.set_focus(back);
+                }
+            }
+            _ => return,
+        }
+        if let Some(e) = self.editor.as_mut() {
+            if !scroll_only {
+                e.ensure_visible();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-update
+// ---------------------------------------------------------------------------
+
+impl App {
+    /// Look for a newer release in the background (`manual` reports "up to date" and errors).
+    pub fn check_updates(&mut self, manual: bool) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if !manual {
+                crate::update::mark_checked();
+            }
+            let result = crate::update::check_latest();
+            let _ = tx.send(Msg::UpdateCheck { manual, result });
+        });
+    }
+
+    pub fn update_dialog(&mut self) {
+        if self.update_running {
+            return self.toast("The update is already downloading…", false);
+        }
+        let Some(r) = self.update.clone() else { return };
+        let exe = crate::update::exe_path().map(|p| p.display().to_string()).unwrap_or_else(|_| "anygit".into());
+        let msg = format!(
+            "anygit {} is available (you have {}).\nRelease notes: {}\n\nanygit will download it from GitHub, verify its SHA-256 checksum and replace {exe}.",
+            r.version,
+            crate::update::current_version(),
+            r.url
+        );
+        self.dialog = Some(Dialog::new("Update anygit", msg).ok("Update", move |app, _| {
+            app.update_running = true;
+            app.toast(format!("Downloading anygit {}…", r.version), false);
+            let tx = app.tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::UpdateDone(crate::update::install(&r)));
+            });
+        }));
+    }
 }

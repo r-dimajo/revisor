@@ -5,6 +5,7 @@ use crate::app::{App, Areas, Bottom, COL_NAMES, DRow, DiffKind, Editing, Hit, Mo
 use crate::git::{Group, NodeKind, RefKind, RepoState};
 use crate::graph;
 use crate::icons;
+use crate::syntax::Tok;
 use crate::theme::{self, Theme, bold, fg};
 use crate::widgets::{Dialog, Field};
 use ratatui::Frame;
@@ -205,7 +206,12 @@ fn compute_areas(app: &App, area: Rect) -> Areas {
     let rh = ((main.height as f32 * app.repos_h).round() as u16).clamp(3.min(main.height), main.height.saturating_sub(6).max(3.min(main.height)));
     a.repos = Rect { height: rh, ..left };
     a.scm = Rect { y: left.y + rh, height: left.height - rh, ..left };
-    let gh = ((main.height as f32 * (1.0 - app.diff_h)).round() as u16).clamp(5.min(main.height), main.height.saturating_sub(3).max(5.min(main.height)));
+    let mut gh = ((main.height as f32 * (1.0 - app.diff_h)).round() as u16).clamp(5.min(main.height), main.height.saturating_sub(3).max(5.min(main.height)));
+    // Like VSCode: an open file gets the whole right column while you work in
+    // Source Control or in the file (focus the graph with 3 to bring it back).
+    if app.editor.is_some() && app.bottom == Bottom::Changes && matches!(app.focus, Pane::Scm | Pane::Diff) {
+        gh = 0;
+    }
     a.graph = Rect { height: gh, ..right };
     a.diff = Rect { y: right.y + gh, height: right.height - gh, ..right };
     a
@@ -235,7 +241,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         cursor = cursor.or(draw_graph(app, buf, a.graph, &th, &mut a));
     }
     if a.diff.area() > 0 {
-        draw_diff(app, buf, a.diff, &th, &mut a);
+        cursor = cursor.or(draw_diff(app, buf, a.diff, &th, &mut a));
     }
     app.areas = a;
     // Splitters (drag the borders with the mouse).
@@ -243,7 +249,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let m = a.main;
         app.hits.push((Rect { x: a.repos.right().saturating_sub(1), y: m.y, width: 2, height: m.height }, Hit::Splitter(Split::Side)));
         app.hits.push((Rect { x: a.repos.x, y: a.repos.bottom().saturating_sub(1), width: a.repos.width.saturating_sub(1), height: 2 }, Hit::Splitter(Split::ReposScm)));
-        app.hits.push((Rect { x: a.graph.x + 1, y: a.graph.bottom().saturating_sub(1), width: a.graph.width.saturating_sub(1), height: 2 }, Hit::Splitter(Split::GraphDiff)));
+        if a.graph.height > 0 {
+            app.hits.push((Rect { x: a.graph.x + 1, y: a.graph.bottom().saturating_sub(1), width: a.graph.width.saturating_sub(1), height: 2 }, Hit::Splitter(Split::GraphDiff)));
+        }
         if let Some(s) = app.drag {
             let r = match s {
                 Split::Side => Rect { x: a.repos.right() - 1, y: m.y, width: 1, height: m.height },
@@ -549,7 +557,11 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
                 }
                 let x0 = rr.x + 3 + if tree { depth * 2 + 2 } else { 0 };
                 let avail = avail.saturating_sub(x0 - (rr.x + 3));
-                put_file(buf, x0, yy, avail, &fe.path, !tree, name_style, th);
+                let end = put_file(buf, x0, yy, avail, &fe.path, !tree, name_style, th);
+                // Unsaved edits in the file view.
+                if g != Group::Staged && app.repo().is_some_and(|r| app.unsaved(r.id, &fe.path)) && end + 2 < x0 + avail {
+                    put(buf, end + 1, yy, 1, "●", bold(th.yellow));
+                }
             }
         }
     }
@@ -598,6 +610,65 @@ fn put_folder(buf: &mut Buffer, x: u16, y: u16, maxw: u16, label: &str, collapse
         cx += 2;
     }
     cx + put_trunc(buf, cx, y, end.saturating_sub(cx), label, fg(th.fg))
+}
+
+/// Paint a line of code in syntax colors. Tabs are expanded to `tabw`, the first
+/// `skip` columns are scrolled away, and the background is left as it is.
+/// `dim` blends the colors toward the background (deleted lines).
+#[allow(clippy::too_many_arguments)]
+pub fn put_code(buf: &mut Buffer, x: u16, y: u16, maxw: u16, text: &str, spans: &[(u32, Tok)], skip: usize, tabw: usize, dim: bool) {
+    let th = theme::t();
+    let style_of = |t: Tok| {
+        let st = theme::syn_style(t);
+        if dim { st.fg(theme::blend(st.fg.unwrap_or(th.fg), th.bg, 0.25)) } else { st }
+    };
+    let maxw = maxw as usize;
+    let (mut col, mut si) = (0usize, 0usize);
+    let mut run = String::new();
+    let mut run_tok = Tok::Plain;
+    let mut run_x = 0usize;
+    let flush = |buf: &mut Buffer, run: &mut String, run_x: usize, t: Tok| {
+        if !run.is_empty() {
+            put(buf, x + run_x as u16, y, (maxw - run_x) as u16, run, style_of(t));
+            run.clear();
+        }
+    };
+    for (b, ch) in text.char_indices() {
+        while si + 1 < spans.len() && spans[si + 1].0 as usize <= b {
+            si += 1;
+        }
+        let t = spans.get(si).filter(|s| s.0 as usize <= b).map(|s| s.1).unwrap_or(Tok::Plain);
+        let (w, glyph) = if ch == '\t' { (tabw - col % tabw, ' ') } else { (unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0), ch) };
+        if w == 0 && ch != '\t' {
+            if col >= skip && !run.is_empty() {
+                run.push(ch);
+            }
+            continue;
+        }
+        if col + w > skip + maxw {
+            break;
+        }
+        if col >= skip {
+            if t != run_tok || run.is_empty() {
+                flush(buf, &mut run, run_x, run_tok);
+                run_tok = t;
+                run_x = col - skip;
+            }
+            if ch == '\t' || glyph.is_control() {
+                run.extend(std::iter::repeat_n(' ', w));
+            } else {
+                run.push(glyph);
+            }
+        } else if col + w > skip {
+            // A wide char or tab cut by the left edge.
+            flush(buf, &mut run, run_x, run_tok);
+            run_tok = t;
+            run_x = 0;
+            run.extend(std::iter::repeat_n(' ', col + w - skip));
+        }
+        col += w;
+    }
+    flush(buf, &mut run, run_x, run_tok);
 }
 
 fn skip_cols(s: &str, n: usize) -> String {
@@ -1077,18 +1148,19 @@ fn draw_detail_line(app: &App, buf: &mut Buffer, r: Rect, k: usize, dh: usize, t
 // ---------------------------------------------------------------------------
 
 /// Bottom-right panel with VSCode-like tabs: CHANGES (diff) and OUTPUT (git log).
-fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Areas) {
+fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Areas) -> Option<(u16, u16)> {
     let focused = app.focus == Pane::Diff;
     let inner = frame_box(buf, r, "", "", focused, th);
     areas.diff_body = inner;
     if r.width < 20 {
-        return;
+        return None;
     }
     // Tabs on the top border
     let y = r.y;
     let mut x = r.x + 2;
     let errs = app.out.unseen_errors;
-    let tabs: [(String, Bottom); 2] = [("CHANGES".into(), Bottom::Changes), (if errs > 0 { format!("OUTPUT ✗{errs}") } else { "OUTPUT".into() }, Bottom::Output)];
+    let first = "CHANGES";
+    let tabs: [(String, Bottom); 2] = [(first.into(), Bottom::Changes), (if errs > 0 { format!("OUTPUT ✗{errs}") } else { "OUTPUT".into() }, Bottom::Output)];
     for (ti, (label, b)) in tabs.into_iter().enumerate() {
         let active = app.bottom == b;
         let num = format!(" {} ", ti + 4);
@@ -1113,7 +1185,16 @@ fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut A
     }
     if app.bottom == Bottom::Output {
         draw_output(app, buf, r, inner, x, th);
-        return;
+        return None;
+    }
+    if app.show_editor() {
+        return draw_editor(app, buf, r, inner, x, th, areas);
+    }
+    // Back to the file view.
+    if app.editor.is_some() && r.width > 50 {
+        let label = "☑ Patch";
+        let bx = r.right().saturating_sub(label.width() as u16 + 16);
+        button(app, buf, bx, y, label.width() as u16 + 2, label, Hit::EditorPatch, th);
     }
     let d = &app.diff;
     let (adds, dels) = d.lines.iter().fold((0, 0), |(a, b), l| match l.kind {
@@ -1131,20 +1212,20 @@ fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut A
     }
 
     if inner.height == 0 {
-        return;
+        return None;
     }
     let d = &app.diff;
     if d.target.is_none() {
         put(buf, inner.x + 1, inner.y, inner.width.saturating_sub(1), "Select a file to see its changes.", fg(th.faint));
-        return;
+        return None;
     }
     if let Some(e) = &d.error {
         put(buf, inner.x + 1, inner.y, inner.width.saturating_sub(1), &format!("Error: {e}"), fg(th.red));
-        return;
+        return None;
     }
     if d.lines.is_empty() {
         put(buf, inner.x + 1, inner.y, inner.width.saturating_sub(1), if d.loading { "Loading…" } else { "No changes (binary or identical)." }, fg(th.faint));
-        return;
+        return None;
     }
     let gutter = 11u16;
     let tw = inner.width.saturating_sub(gutter + 1);
@@ -1177,12 +1258,247 @@ fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut A
                 put(buf, rr.x, y, 4, &num(l.old), fg(th.faint));
                 put(buf, rr.x + 5, y, 4, &num(l.new), fg(th.faint));
                 put(buf, rr.x + gutter - 1, y, 1, sign, bold(sc));
-                let tc = if l.kind == DiffKind::Ctx { th.fg } else { sc };
-                put(buf, rr.x + gutter + 1, y, tw, &text, fg(tc));
+                if l.spans.is_empty() {
+                    let tc = if l.kind == DiffKind::Ctx { th.fg } else { sc };
+                    put(buf, rr.x + gutter + 1, y, tw, &text, fg(tc));
+                } else {
+                    put_code(buf, rr.x + gutter + 1, y, tw, &l.text, &l.spans, d.hscroll, 4, l.kind == DiffKind::Del);
+                }
             }
         }
     }
     scrollbar(buf, inner, d.lines.len(), scroll, th);
+    if focused && inner.height > 1 && r.width > 60 && app.editor.is_some() {
+        let hint = " x File view ";
+        put(buf, r.right().saturating_sub(hint.width() as u16 + 2), r.bottom() - 1, hint.width() as u16, hint, fg(th.dim));
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Editor
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: u16, th: &Theme, areas: &mut Areas) -> Option<(u16, u16)> {
+    use crate::editor::{Mark, VRow, disp_col};
+    let focused = app.focus == Pane::Diff;
+    let ed = app.editor.as_mut()?;
+    ed.refresh_diff();
+    ed.hl_pending = false;
+    ed.hl_deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(30));
+    // Title: path, state, language, versions; toggles and position on the right.
+    let (adds, dels) = ed.stats();
+    let ro = ed.readonly();
+    // "vs Index" for the working tree, "Index vs HEAD", "a1b2c3d4 vs e5f6a7b8"…
+    let versions = match ed.src {
+        crate::editor::Rev::Work => format!("vs {}", ed.base_rev.label()),
+        _ => format!("{} vs {}", ed.src.label(), ed.base_rev.label()),
+    };
+    let right = format!(" +{adds} −{dels}  Ln {}, Col {} ", ed.row + 1, disp_col(&ed.lines[ed.row], ed.col, ed.tabw) + 1);
+    let toggles = [
+        (format!("{} Fold", if ed.fold { "☑" } else { "☐" }), Hit::EditorFold),
+        (format!("{} Inline", if ed.inline { "☑" } else { "☐" }), Hit::EditorInline),
+        ("☐ Patch".to_string(), Hit::EditorPatch),
+    ];
+    let tw: u16 = toggles.iter().map(|(l, _)| l.width() as u16 + 2).sum();
+    let rw = right.width() as u16;
+    // The title comes first: the toggles (also in the F9 menu) only when they fit.
+    let title_w = (ed.path.width() + versions.width() + ed.lang().width() + 18) as u16;
+    let show_toggles = r.width.saturating_sub(tabs_end - r.x) > rw + tw + title_w;
+    let reserve = rw + 2 + if show_toggles { tw } else { 0 };
+    let mut tx = tabs_end;
+    let end = r.right().saturating_sub(reserve + 1);
+    if app.repos.len() > 1 {
+        if let Some(name) = app.repos.iter().find(|x| x.id == ed.repo).map(|x| x.name.clone()) {
+            tx += put(buf, tx, r.y, end.saturating_sub(tx), &format!(" {name} ·"), fg(th.dim));
+        }
+    }
+    tx += put_trunc(buf, tx, r.y, end.saturating_sub(tx), &format!(" {} ", ed.path), bold(th.fg));
+    if ed.modified() {
+        tx += put(buf, tx, r.y, end.saturating_sub(tx), "● ", bold(th.yellow));
+    }
+    if ed.disk_changed {
+        tx += put(buf, tx, r.y, end.saturating_sub(tx), "⚠ changed on disk ", bold(th.red));
+    }
+    if ro {
+        tx += put(buf, tx, r.y, end.saturating_sub(tx), "read-only ", bold(th.dim));
+    }
+    put_trunc(buf, tx, r.y, end.saturating_sub(tx), &format!("{} · {versions} ", ed.lang()), fg(th.dim));
+    let mut toggle_rects = vec![];
+    if show_toggles {
+        let mut bx = r.right().saturating_sub(reserve);
+        for (label, hit) in toggles {
+            let w = label.width() as u16 + 2;
+            toggle_rects.push((Rect { x: bx, y: r.y, width: w, height: 1 }, label, hit));
+            bx += w;
+        }
+    }
+    if r.width > rw + 20 {
+        put(buf, r.right().saturating_sub(rw + 1), r.y, rw, &right, fg(th.dim));
+    }
+    if inner.height == 0 || inner.width < 10 {
+        return None;
+    }
+    let mut body = inner;
+    let find_y = inner.bottom() - 1;
+    if ed.find.is_some() && body.height > 1 {
+        body.height -= 1;
+    }
+    let digits = ed.lines.len().max(ed.base.as_ref().map(|b| b.len()).unwrap_or(0)).to_string().len().max(3) as u16;
+    // Actions for the change under the cursor, on its first row.
+    let acts = crate::app::hunk_actions(ed);
+    let cur_hunk = if ed.base.is_some() && !acts.is_empty() { ed.hunk_at(ed.row).map(|k| ed.hunks[k]) } else { None };
+    let hunk_row = cur_hunk.map(|h| {
+        let first_line = ed.line_vrow.get(h.new_start).copied().unwrap_or(ed.vrows.len());
+        if ed.inline { first_line.saturating_sub(h.old_len) } else { first_line }
+    });
+    let mut hunk_btns: Vec<(Rect, &str, crate::app::HunkAct)> = vec![];
+    let gutter = digits + 3;
+    let text = Rect { x: body.x + gutter, y: body.y, width: body.width.saturating_sub(gutter + 1), height: body.height };
+    ed.view_h = body.height as usize;
+    ed.view_w = text.width as usize;
+    ed.scroll = ed.scroll.min(ed.vrows.len().saturating_sub(1));
+    let sel = ed.selection();
+    let match_bg = theme::blend(th.yellow, th.bg, 0.62);
+    let mut cursor = None;
+    for vi in 0..body.height as usize {
+        let v = ed.scroll + vi;
+        let Some(vr) = ed.vrows.get(v).copied() else { break };
+        let y = body.y + vi as u16;
+        let rr = row(body, y);
+        match vr {
+            VRow::Line(i) => {
+                let mark = ed.marks.get(i).copied().flatten();
+                let tint = match mark {
+                    Some(_) if ed.inline => Some(th.diff_add_bg),
+                    _ if i == ed.row && focused => Some(th.hover),
+                    _ => None,
+                };
+                if let Some(c) = tint {
+                    bg(buf, Rect { width: rr.width.saturating_sub(1), ..rr }, c);
+                }
+                let nst = if i == ed.row { fg(th.fg) } else { fg(th.faint) };
+                put(buf, body.x, y, digits, &format!("{:>w$}", i + 1, w = digits as usize), nst);
+                let (glyph, c) = match mark {
+                    Some(Mark::Added) => ("▎", th.green),
+                    Some(Mark::Modified) => ("▎", th.blue),
+                    None if !ed.inline && ed.deleted_above.contains(&i) => ("▔", th.red),
+                    None => (" ", th.fg),
+                };
+                put(buf, body.x + digits + 1, y, 1, glyph, fg(c));
+                // Find matches and selection backgrounds.
+                let line = ed.lines[i].clone();
+                let col_of = |b: usize| disp_col(&line, line[..b].chars().count(), ed.tabw);
+                let paint = |buf: &mut Buffer, x0: usize, x1: usize, c: Color| {
+                    let (s, e) = (x0.max(ed.hscroll), x1.min(ed.hscroll + text.width as usize));
+                    if s < e {
+                        bg(buf, Rect { x: text.x + (s - ed.hscroll) as u16, y, width: (e - s) as u16, height: 1 }, c);
+                    }
+                };
+                for (s, e) in if ed.find.is_some() { ed.matches_in(i) } else { vec![] } {
+                    paint(buf, col_of(s), col_of(e), match_bg);
+                }
+                if let Some((s, e)) = sel {
+                    if s.0 <= i && i <= e.0 {
+                        let x0 = if i == s.0 { disp_col(&line, s.1, ed.tabw) } else { 0 };
+                        let x1 = if i == e.0 { disp_col(&line, e.1, ed.tabw) } else { disp_col(&line, usize::MAX, ed.tabw) + 1 };
+                        paint(buf, x0, x1, th.sel_bg);
+                    }
+                }
+                let spans = ed.spans(i).to_vec();
+                put_code(buf, text.x, y, text.width, &line, &spans, ed.hscroll, ed.tabw, false);
+                if i == ed.row && focused && ed.find.is_none() {
+                    let cx = disp_col(&line, ed.col, ed.tabw);
+                    if cx >= ed.hscroll && cx < ed.hscroll + text.width as usize {
+                        cursor = Some((text.x + (cx - ed.hscroll) as u16, y));
+                    }
+                }
+            }
+            VRow::Deleted(o) => {
+                bg(buf, Rect { width: rr.width.saturating_sub(1), ..rr }, th.diff_del_bg);
+                put(buf, body.x + digits + 1, y, 1, "−", bold(th.red));
+                let line = ed.base.as_ref().and_then(|b| b.get(o)).cloned().unwrap_or_default();
+                let spans = ed.base_spans(o).to_vec();
+                put_code(buf, text.x, y, text.width, &line, &spans, ed.hscroll, ed.tabw, true);
+            }
+            VRow::Fold(_, len) => {
+                bg(buf, Rect { width: rr.width.saturating_sub(1), ..rr }, th.sel_dim);
+                put(buf, body.x, y, digits + 2, &format!("{:>w$}", "⋯", w = digits as usize), fg(th.faint));
+                let label = format!("{len} unchanged lines   click to show · Alt+C shows all");
+                put_trunc(buf, text.x, y, text.width, &label, fg(th.dim));
+            }
+        }
+        if hunk_row == Some(v) && focused {
+            let mut bx = text.right();
+            for a in acts.iter().rev() {
+                let label = match a {
+                    crate::app::HunkAct::Stage => "+ Stage",
+                    crate::app::HunkAct::Unstage => "− Unstage",
+                    crate::app::HunkAct::Revert => "↶ Revert",
+                };
+                let w = label.width() as u16 + 2;
+                bx = bx.saturating_sub(w + 1);
+                hunk_btns.push((Rect { x: bx, y, width: w, height: 1 }, label, *a));
+            }
+        }
+    }
+    // Scrollbar with change markers (overview ruler).
+    let total = ed.vrows.len();
+    scrollbar(buf, body, total, ed.scroll, th);
+    let h = body.height as usize;
+    if total > h && h > 2 {
+        let x = body.right() - 1;
+        for (v, vr) in ed.vrows.iter().enumerate() {
+            let c = match vr {
+                VRow::Deleted(_) => th.red,
+                VRow::Line(i) => match ed.marks.get(*i).copied().flatten() {
+                    Some(Mark::Added) => th.green,
+                    Some(Mark::Modified) => th.blue,
+                    None => continue,
+                },
+                VRow::Fold(..) => continue,
+            };
+            if let Some(cell) = buf.cell_mut(Position { x, y: body.y + (v * h / total) as u16 }) {
+                cell.set_fg(c);
+                if cell.symbol() == " " {
+                    cell.set_symbol("▕");
+                }
+            }
+        }
+    }
+    // Find bar.
+    if let Some(f) = &ed.find {
+        let rr = row(inner, find_y);
+        bg(buf, rr, th.input_bg);
+        let n = ed.match_count();
+        let label = " Find: ";
+        let mut x = rr.x + put(buf, rr.x, find_y, rr.width, label, bold(th.accent));
+        let stat = if ed.find_query.is_empty() { String::new() } else if n == 0 { " No results ".into() } else { format!(" {n} matches ") };
+        let help = "  Enter/↓ next · ↑ prev · Esc close ";
+        let qw = rr.width.saturating_sub(label.width() as u16 + stat.width() as u16 + help.width() as u16).max(10);
+        put_trunc(buf, x, find_y, qw, &f.text(), fg(th.fg));
+        cursor = Some((x + (f.cursor_x() as u16).min(qw.saturating_sub(1)), find_y));
+        x += qw;
+        x += put(buf, x, find_y, rr.right().saturating_sub(x), &stat, if n == 0 && !ed.find_query.is_empty() { bold(th.red) } else { fg(th.dim) });
+        put(buf, x, find_y, rr.right().saturating_sub(x), help, fg(th.faint));
+    }
+    ed.hl_deadline = None;
+    areas.editor_text = text;
+    app.hits.push((Rect { x: body.x, width: body.width.saturating_sub(1), ..body }, Hit::EditorText));
+    for (rect, label, a) in hunk_btns {
+        let st = if hovered(app, rect) { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_bg).add_modifier(Modifier::BOLD) };
+        fill(buf, rect, st);
+        put(buf, rect.x + 1, rect.y, rect.width.saturating_sub(2), label, st);
+        app.hits.push((rect, Hit::EditorHunk(a)));
+    }
+    for (rect, label, hit) in toggle_rects {
+        let st = if hovered(app, rect) { Style::new().fg(th.fg).bg(th.hover) } else { fg(th.dim) };
+        fill(buf, rect, st);
+        put(buf, rect.x + 1, rect.y, rect.width.saturating_sub(2), &label, st);
+        app.hits.push((rect, hit));
+    }
+    cursor.filter(|_| focused)
 }
 
 fn draw_output(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: u16, th: &Theme) {
@@ -1278,7 +1594,8 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
         Pane::Diff => 4,
     };
     if r.width > 70 {
-        for (n, label) in [(1u8, "Repos"), (2, "Source"), (3, "Graph"), (4, "Changes"), (5, "Output")] {
+        let four = "Changes";
+        for (n, label) in [(1u8, "Repos"), (2, "Source"), (3, "Graph"), (4, four), (5, "Output")] {
             let sx = x;
             x += put(buf, x, r.y, 1, &n.to_string(), bold(th.fg));
             let st = if n == cur { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim) };
@@ -1292,14 +1609,23 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
         (Mode::Resize, _) => vec![("←↓↑→ hjkl", "Move border"), ("+ -", "Grow/Shrink"), ("Tab", "Pane"), ("c", "Graph columns"), ("Esc", "Done")],
         (_, Editing::Message) => vec![("Ctrl+Enter", "Commit"), ("Enter", "New line"), ("Esc", "Done"), ("Alt+hjkl", "Focus")],
         (_, Editing::Find) => vec![("Enter", "Next"), ("↑", "Prev"), ("Esc", "Close")],
+        _ if app.editor_focused() && app.editor.as_ref().is_some_and(|e| e.readonly()) => {
+            let mut v = vec![("Alt+N/P", "Next/Prev change")];
+            if app.editor.as_ref().is_some_and(|e| !crate::app::hunk_actions(e).is_empty()) {
+                v.push(("Alt+U", "Unstage change"));
+            }
+            v.extend([("e", "Edit working copy"), ("Alt+C", "Collapse"), ("x", "Patch"), ("/", "Find"), ("F9", "Menu"), ("Esc", "Back")]);
+            v
+        }
+        _ if app.editor_focused() => vec![("Ctrl+S", "Save"), ("Alt+N/P", "Next/Prev change"), ("Alt+S", "Stage change"), ("Alt+R", "Revert change"), ("Alt+C", "Collapse"), ("Ctrl+Z/Y", "Undo/Redo"), ("Ctrl+F", "Find"), ("F9", "Menu"), ("Esc", "Back")],
         _ => {
             let mut v = vec![];
             match app.focus {
-                Pane::Scm => v.extend([("Space", "Stage"), ("d", "Discard"), ("i", "Message"), ("c", "Commit"), ("v", if app.tree_view { "List" } else { "Tree" })]),
+                Pane::Scm => v.extend([("Space", "Stage"), ("Enter", "Open"), ("d", "Discard"), ("i", "Message"), ("c", "Commit"), ("v", if app.tree_view { "List" } else { "Tree" })]),
                 Pane::Graph => v.extend([("Enter", "Details"), ("J/K", "Files"), ("m", "Actions"), ("/", "Find")]),
                 Pane::Repos => v.extend([("j/k", "Switch"), ("m", "Actions"), ("a", "Add")]),
                 Pane::Diff if app.bottom == Bottom::Output => v.extend([("j/k", "Scroll"), ("G", "Follow"), ("v", "Background"), ("x", "Clear")]),
-                Pane::Diff => v.extend([("j/k", "Scroll"), ("{ }", "Hunk")]),
+                Pane::Diff => v.extend([("x", "File view"), ("j/k", "Scroll"), ("{ }", "Hunk")]),
             }
             v.extend([("[ ]", "Repo"), ("Ctrl+n", "Resize"), ("z", "Zoom"), ("F1", "Help"), ("q", "Quit")]);
             v
@@ -1313,10 +1639,22 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
         let busy: Vec<String> = app.repos.iter().flat_map(|rp| rp.busy.iter().map(move |b| format!("{b} ({})", rp.name))).collect();
         if busy.is_empty() { None } else { Some((format!("{} {}", SPINNER[app.spinner % SPINNER.len()], busy.join(", ")), fg(th.accent))) }
     };
+    let mut update_badge = false;
+    let msg = msg.or_else(|| {
+        if app.update_running {
+            Some((format!("{} Updating anygit…", SPINNER[app.spinner % SPINNER.len()]), fg(th.accent)))
+        } else {
+            update_badge = true;
+            app.update.as_ref().map(|u| (format!("⬆ anygit {} available (U)", u.version), bold(th.accent)))
+        }
+    });
     if let Some((m, st)) = msg {
         let w = (m.width() as u16 + 2).min(r.width / 2);
         right_w = w;
         put_trunc(buf, r.right() - w, r.y, w - 1, &m, st);
+        if update_badge {
+            app.hits.push((Rect { x: r.right() - w, y: r.y, width: w, height: 1 }, Hit::Update));
+        }
     }
     let limit = r.right().saturating_sub(right_w + 1);
     for (k, l) in hints {
@@ -1531,6 +1869,7 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("i", "Write commit message"),
             ("O", "Git OUTPUT panel (every git command, errors)"),
             ("T / I", "Color theme / file icon theme (live preview)"),
+            ("U", "Check for updates / update anygit"),
             ("v", "File lists: tree or list"),
             ("m . Menu F9, right-click", "Context menu (1-9 or first letter picks)"),
             ("q, Ctrl+c", "Quit"),
@@ -1544,8 +1883,22 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("F9", "Context menu"),
             ("F10", "Quit"),
         ]),
+        ("File view (select a file; Enter or e focuses it)", &[
+            ("Ctrl+S / Esc / Ctrl+W", "Save / back to the list / close"),
+            ("Alt+N / Alt+P", "Next / previous change, then the next changed file in any repo"),
+            ("Alt+S / Alt+U / Alt+R", "Stage / unstage / revert the change at the cursor"),
+            ("Alt+C / Alt+D / Alt+X", "Collapse unchanged regions / inline diff / show as patch"),
+            ("e  (read-only views)", "Edit the working copy (staged files and commits are read-only)"),
+            ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
+            ("Ctrl+C X V / Ctrl+A", "Copy, cut, paste (line when nothing selected) / select all"),
+            ("Ctrl+D / Ctrl+K / Alt+↑↓", "Duplicate / cut / move line"),
+            ("Tab / Shift+Tab", "Indent / outdent"),
+            ("Ctrl+F, F3 / Ctrl+G", "Find, next match / go to line"),
+            ("Ctrl+O, E in Source Control", "Open in external editor (config: editor = \"micro\")"),
+        ]),
         ("Source Control", &[
             ("Ctrl+Enter, Ctrl+s", "Commit (Alt+Enter too)"),
+            ("Enter / e", "Open the file and focus it (selecting already shows it)"),
             ("Space / s", "Stage or unstage (file, folder or group)"),
             ("h / l", "Collapse / expand folder (h on a file: parent)"),
             ("d", "Discard changes"),
@@ -1563,6 +1916,7 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("/  n  N", "Find, next, previous"),
             ("double-click label", "Checkout branch"),
         ]),
+        ("Changes", &[("e / Enter", "Edit the file at this line"), ("j/k  { }", "Scroll / previous, next hunk")]),
         ("Resize (Ctrl+n)", &[("hjkl / arrows, + -", "Move borders, grow / shrink pane"), ("c  < >  0", "Graph column: pick, narrow / widen, reset")]),
         ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll")]),
     ];

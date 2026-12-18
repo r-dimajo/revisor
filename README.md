@@ -4,20 +4,10 @@ A fast, native terminal Git client built around **workspaces with many repositor
 modelled on VSCode's Source Control view and the *Git Graph* extension, with full
 mouse support.
 
-```
-╭─ REPOSITORIES ──────────── 4 ─╮╭─ GIT GRAPH · api ───────────────────────────────── ⎇ main ─╮
-│▌ api          ⎇ main* 1↑  3   ││Branches: Show All ▾  ☑ Show Remote Branches   ⌕ Find ⟳ ⤓ ↓ ↑ │
-│  lib                  ⎇ main  ││ Graph  Description                       Date        Commit  │
-│  tools             ⎇ develop  ││ ◌      Uncommitted Changes (3)           *           *       │
-│  web          ⎇ main*  1      ││ ┆ ●     feature/ui  origin  Start UI…    18 Dec 2026 d5392c0a│
-╰───────────────────────────────╯│ ◉─┼─╯   ⎇ main  Local only commit        18 Dec 2026 39f2d764│
-╭─ SOURCE CONTROL · api ────────╮│ ●─┼─╮   ◇ v0.1.0  Merge branch 'feat…'   18 Dec 2026 fcdc5431│
-│ ╭───────────────────────────╮ ││ ●─╯ │  Fix typo in README              18 Dec 2026 fb1c0ae4│
-│ │ Message (Ctrl+Enter …)    │ │╰─────────────────────────────────────────────────────────────╯
-│ ╰───────────────────────────╯ │╭─ CHANGES · README.md (Working Tree) ───────────── +1 −0 ─╮
-│        ✓ Commit         │ ▾  ││ @@ -4,3 +4,4 @@                                            │
-│ ⌄ Staged Changes          1   ││   6    6   ahead                                           │
-│   README.md                M  ││        7 + change                                          │
+![anygit: four repositories, the Git Graph and a syntax-highlighted diff](docs/screenshot.png)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/r-dimajo/anygit/main/install.sh | sh
 ```
 
 ## Why
@@ -41,6 +31,18 @@ both cases:
   commits keeps each branch a continuous line, and the merge and branch curves are drawn
   there, so a commit row holds only its dot. *Compact* (`c`) packs one commit per row
   instead.
+- **One file view for every change.** Selecting a file, in Source Control or in a
+  commit of the graph, shows the whole file with its changes inline, like VSCode's diff
+  editor: deleted lines in red between the lines, added and modified lines tinted, marks
+  in the gutter, and unchanged regions folded away. Working-tree files are editable;
+  staged versions and commits are read-only. Stage, unstage or revert a single change,
+  and jump through every change of every repository with `Alt+N` / `Alt+P`. The classic
+  patch is one key away (`Alt+X`). See
+  [Reviewing AI-generated code](#reviewing-ai-generated-code).
+- **Syntax highlighting that matches the theme.** Over 200 languages (the grammars
+  `bat` uses) are detected from the file name, extension or shebang. Diffs and the editor
+  are colored with each theme's own palette, so Dracula code looks like Dracula and
+  Gruvbox code looks like Gruvbox.
 - **Everything is interactive.** Right-click a commit, branch label, remote branch, tag,
   stash or the uncommitted node for the same actions git-graph offers. Each one opens a
   dialog with the usual options (`--no-ff`, squash, force delete, reset mode, include
@@ -73,15 +75,118 @@ both cases:
   few MB. History loads 1,000 commits at a time and the next page loads when you reach
   the end.
 
+## Reviewing AI-generated code
+
+![Reviewing a change in the built-in editor, Tokyo Night theme](docs/editor.png)
+
+Coding agents leave changes in several repositories at once. anygit lists every repository
+with pending changes, and the file view lets you go through all of them in one pass:
+
+1. Run `anygit` in the folder that holds your repositories.
+2. Select a changed file in *Source Control* (`2`, then `j`/`k`). It shows in the file
+   view on the right, with unchanged regions folded. Press `Enter` (or `e`) to move into
+   it. Keys now type text, so switch panes with `Alt+1`–`Alt+5`; `Esc` goes back to the
+   list.
+3. `Alt+N` jumps to the next change. After the last change of a file it opens the next
+   changed file, then the next repository with changes. `Alt+P` goes back.
+4. For each change: **`Alt+S` stages it** (accept), **`Alt+R` reverts it** (reject, undo
+   with `Ctrl+Z`), or fix the code in place and save with `Ctrl+S`. The buttons on the
+   change under the cursor do the same with the mouse. Staging moves to the next change.
+5. Commit what you staged.
+
+Notes:
+
+- Changes are shown against the **index**, so a staged change stops being highlighted:
+  what is left is what you haven't reviewed. A file under *Staged Changes* shows the
+  index against `HEAD` (read-only), and `Alt+U` unstages one change. A file of a commit
+  in the graph shows that commit against its parent (read-only); `e` opens the working
+  copy instead.
+- `Alt+C` folds or unfolds the unchanged regions (click a fold to open it), `Alt+D`
+  turns the inline deleted lines off, `Alt+X` switches to the classic patch.
+- Edits are kept when you look at another file: the file gets a `●` in Source Control,
+  and quitting asks whether to save.
+- If an agent (or another editor) writes the file while it is open, anygit reloads it. If
+  you have unsaved edits, it warns you instead.
+- Keys follow VSCode and micro: `Ctrl+S`, `Ctrl+Z`/`Ctrl+Y`, `Ctrl+C`/`X`/`V` (whole line
+  when nothing is selected), `Ctrl+A`, `Ctrl+D` duplicate line, `Ctrl+K` cut line,
+  `Alt+↑`/`Alt+↓` move lines, `Tab`/`Shift+Tab` indent, `Ctrl+F` find, `Ctrl+G` go to
+  line, `F9` or right-click for the menu, `Ctrl+W` closes.
+- `Ctrl+V` pastes what you copied in anygit. To paste from other programs, use your
+  terminal's paste (`Ctrl+Shift+V`, `Cmd+V`). Copying also reaches the system clipboard
+  (OSC 52, `wl-copy`, `xclip`).
+- **External editor.** `Ctrl+O` in the editor (or `E` in *Source Control*) opens the
+  file in your own editor at the cursor's line. anygit suspends itself and comes back
+  when the editor exits. It uses `editor` from the config, else `$VISUAL`, else
+  `$EDITOR`. [TTT](https://tttedit.dev), micro, Helix, Vim/Neovim, nano, Emacs, Kakoune,
+  Sublime, Zed and VSCode get the right "open at line" arguments:
+
+  ```toml
+  # ~/.config/anygit/config.toml
+  editor = "ttt"            # or "micro", "hx", "nvim", "code --wait", ...
+  ```
+
+### What anygit is not
+
+anygit is where changes get reviewed before they enter the history, not an IDE. It
+won't grow a project-wide file explorer, language servers, a debugger or a terminal:
+writing new code belongs in your editor, one `Ctrl+O` away. What it does add is
+anything that helps you understand, accept, reject or touch up a change.
+
 ## Install
 
+Linux (including WSL) and macOS, x86_64 and arm64:
+
 ```sh
+curl -fsSL https://raw.githubusercontent.com/r-dimajo/anygit/main/install.sh | sh
+```
+
+The script downloads the latest release for your platform from GitHub, checks its
+SHA-256 checksum and installs a single static binary to `~/.local/bin`. It tells you if
+that folder is not on your `PATH`. Options:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/r-dimajo/anygit/main/install.sh | sh -s -- --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/r-dimajo/anygit/main/install.sh | sh -s -- --version v0.2.0
+```
+
+If no prebuilt binary fits your system, the script builds from source with `cargo`. You
+can also do that yourself:
+
+```sh
+cargo install --locked --git https://github.com/r-dimajo/anygit
+# or, from a clone:
 cargo install --path .
 ```
 
 Requires `git` in `PATH`. Works best in a true-color terminal (kitty, WezTerm, Ghostty,
 Alacritty, foot, iTerm2, Windows Terminal). Pick the `terminal` theme for terminals
 without true color.
+
+### Updates
+
+anygit checks GitHub for a new release at most once a day, in the background. When there
+is one, the status bar shows `⬆ anygit X available (U)`. Press `U` (or click it) to
+download, verify and install it in place, then restart. `U` also checks on demand. From
+the shell:
+
+```sh
+anygit update           # install the latest release
+anygit update --check   # only report
+```
+
+The check sends one request to `api.github.com` and nothing else. Turn it off with
+`check_updates = false` in `~/.config/anygit/config.toml`, or set
+`ANYGIT_NO_UPDATE_CHECK=1`.
+
+To uninstall, delete the binary (`rm ~/.local/bin/anygit`) and, optionally,
+`~/.config/anygit`.
+
+### Try it on a demo workspace
+
+```sh
+scripts/demo-workspace.sh /tmp/anygit-demo   # four repos with branches, a remote and uncommitted changes
+anygit /tmp/anygit-demo
+```
 
 ## Usage
 
@@ -99,12 +204,13 @@ repositories.
 
 | Where | Keys |
 |---|---|
-| Global | `1`–`5` / `Alt+1`–`5` jump to pane · `Tab` cycle panes · `Alt+hjkl` focus · `Ctrl+n` resize mode · `Alt+= / Alt+-` grow/shrink · `Alt+f` / `z` fullscreen · `[` `]` switch repo · `f` fetch · `p` pull · `P` push · `S` sync · `R` refresh · `O` git output · `i` write message · `v` tree/list · `T` color theme · `I` icon theme · `m` context menu · `?` help · `q` quit |
+| Global | `1`–`5` / `Alt+1`–`5` jump to pane · `Tab` cycle panes · `Alt+hjkl` focus · `Ctrl+n` resize mode · `Alt+= / Alt+-` grow/shrink · `Alt+f` / `z` fullscreen · `[` `]` switch repo · `f` fetch · `p` pull · `P` push · `S` sync · `R` refresh · `O` git output · `i` write message · `v` tree/list · `T` color theme · `I` icon theme · `U` update · `m` context menu · `?` help · `q` quit |
 | Function keys | `F1` help · `F2` commit message · `F3` find · `F4` tree/list · `F5` refresh · `F6` branches · `F7` pull · `F8` push · `F9` context menu · `F10` quit |
 | Menus | `j`/`k` move · `1`–`9` pick · first letter jumps · `Enter` run · `Esc` close |
-| Source Control | `Ctrl+Enter` / `Alt+Enter` / `Ctrl+s` commit · `Space` stage/unstage (file, folder, group) · `h`/`l` collapse/expand folder · `d` discard · `a` / `u` stage/unstage all · `c` primary button |
+| Source Control | `Ctrl+Enter` / `Alt+Enter` / `Ctrl+s` commit · `Space` stage/unstage (file, folder, group) · `Enter` / `e` focus the file · `E` external editor · `h`/`l` collapse/expand folder · `d` discard · `a` / `u` stage/unstage all · `c` primary button |
 | Git Graph | `Enter`/`l` details · `Esc`/`h` close · `J`/`K` next/prev file (`Enter` opens its diff) · `y` copy hash · `m` actions menu · `o` checkout · `b` branch · `t` tag · `r` toggle remotes · `c` compact rows · `/` find · `n`/`N` |
-| Diff | `j`/`k` scroll · `{` `}` previous/next hunk · `h`/`l` horizontal scroll |
+| Patch view | `x` / `e` back to the file view · `j`/`k` scroll · `{` `}` previous/next hunk · `h`/`l` horizontal scroll |
+| File view | `Ctrl+S` save · `Esc` back to the list · `Ctrl+W` close · `Alt+N` / `Alt+P` next/previous change (across files and repos) · `Alt+S` / `Alt+U` / `Alt+R` stage / unstage / revert change · `Alt+C` fold unchanged · `Alt+D` inline diff · `Alt+X` patch view · `Ctrl+Z` / `Ctrl+Y` undo/redo · `Ctrl+C` `X` `V` · `Ctrl+A` · `Ctrl+D` duplicate line · `Ctrl+K` cut line · `Alt+↑↓` move lines · `Ctrl+F` / `F3` find · `Ctrl+G` go to line · `Ctrl+O` external editor · `F9` menu · `Alt+1`–`5` panes · read-only views: `j`/`k`, `g`/`G`, `/`, `e` edit working copy |
 | Output | `O` show/hide · `j`/`k` scroll · `G` follow · `v` background commands · `x` clear · `c` back to Changes |
 | Resize mode (`Ctrl+n`) | `hjkl` move borders · `+`/`-` grow/shrink · `c` pick graph column · `<` `>` narrow/widen it · `0` reset columns |
 | Mouse | click, right-click menus, double-click a branch label to check it out, drag pane borders and graph column edges, wheel |
@@ -134,6 +240,19 @@ accent = "#ff2a6d"
 graph = ["#ff2a6d", "#01cdfe", "#05ffa1", "#b967ff"]
 ```
 
+Code colors come from the theme too. Every built-in theme carries its editor palette,
+and a custom theme can set any of these in a `[syntax]` table. Missing ones are derived
+from the theme colors:
+
+```toml
+[syntax]
+comment = "#6a9955"
+keyword = "#569cd6"      # also: control, string, escape, regex, number, constant,
+function = "#dcdcaa"     # function, type, variable, property, parameter, operator,
+type = "#4ec9b0"         # punctuation, macro, attribute, tag, heading, link,
+string = "#ce9178"       # inserted, deleted, plain
+```
+
 ```sh
 anygit theme-install themes/synthwave-night.toml   # copy into ~/.config/anygit/themes
 anygit theme-export gruvbox-dark > mine.toml       # start from an existing theme
@@ -141,9 +260,10 @@ anygit themes                                      # list
 ```
 
 Config keys in `~/.config/anygit/config.toml`: `theme`, `icons` (`seti`, `material`,
-`codicons`, `dots`, `none`), `file_view` (`tree` or `list`), `compact_graph`, and
+`codicons`, `dots`, `none`), `file_view` (`tree` or `list`), `compact_graph`,
 `graph_columns` (widths of graph, date, author and commit columns; 0 means auto for the
-graph and hidden for the others). `--icons NAME` / `--no-icons` override the icon set.
+graph and hidden for the others), `editor` (external editor command) and
+`check_updates` (`false` turns off the daily update check). `--icons NAME` / `--no-icons` override the icon set.
 
 *Customize Current Theme…* in the picker opens the current theme in `$EDITOR` and
 reloads it when you save and quit.
@@ -160,6 +280,11 @@ reloads it when you save and quit.
 | `src/widgets.rs` | Text editor, context menu, dialog |
 | `src/tree.rs` | Flat path list → collapsible, compacted folder tree |
 | `src/icons.rs` | File type detection and the icon sets |
+| `src/editor.rs` | File view: any version of a file (working tree, index, commit) diffed live against another; inline deleted rows, folding, gutter marks, per-change revert/stage/unstage text, editing, undo, find |
+| `src/syntax.rs` | Language detection and highlighting (syntect with bat's grammars); TextMate scopes are mapped to theme token colors |
+| `src/update.rs` | Release check and self-update (curl/wget, sha256sum, tar) |
+| `install.sh` | `curl \| sh` installer; release binaries are built by `.github/workflows/release.yml` on `v*` tags |
+| `scripts/` | `demo-workspace.sh` (sample repositories), `screenshot.sh` + `ansi2png` (the README images) |
 
 anygit calls the `git` CLI instead of libgit2, so hooks, credential helpers, signing,
 `includeIf` and the rest of your git config behave exactly as in your shell.

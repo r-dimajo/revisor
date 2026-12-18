@@ -1,0 +1,10 @@
+[package]
+name = "ansi2png"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+fontdue = "0.9"
+png = "0.17"
+unicode-width = "0.2"
+[profile.release]
+opt-level = 3

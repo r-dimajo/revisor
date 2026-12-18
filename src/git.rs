@@ -678,6 +678,15 @@ pub enum DiffTarget {
     Revs { base: Option<String>, rev: String, path: String, orig: Option<String> },
 }
 
+impl DiffTarget {
+    /// Repository-relative path of the file.
+    pub fn path(&self) -> &str {
+        match self {
+            DiffTarget::Working { path, .. } | DiffTarget::Uncommitted { path, .. } | DiffTarget::Revs { path, .. } => path,
+        }
+    }
+}
+
 pub fn load_diff(repo: &Path, t: &DiffTarget) -> Result<String> {
     let common = ["--no-color", "--no-ext-diff", "-M"];
     let untracked_diff = |path: &str| run_codes(repo, &["diff", "--no-color", "--no-index", "--", "/dev/null", path], None, &[0, 1]);
@@ -842,4 +851,10 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&strip_jsonc(s)).unwrap();
         assert_eq!(v["folders"][1]["path"], "b//c");
     }
+}
+
+/// Contents of `spec` (e.g. `:path`, `HEAD:path`), or None when it does not exist.
+pub fn show_blob(dir: &Path, spec: &str) -> Result<Option<Vec<u8>>> {
+    let out = git_cmd(dir).args(["cat-file", "blob", spec]).stdin(Stdio::null()).stderr(Stdio::null()).output()?;
+    Ok(if out.status.success() { Some(out.stdout) } else { None })
 }
