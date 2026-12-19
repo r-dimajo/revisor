@@ -7,7 +7,7 @@
 //! * `none`     – no icons
 //!
 //! Pick one with `I` (live preview), `icons = "material"` in
-//! ~/.config/anygit/config.toml, or `--icons NAME`.
+//! ~/.config/revisor/config.toml, or `--icons NAME`.
 
 use ratatui::style::Color;
 use std::sync::atomic::{AtomicU8, Ordering};

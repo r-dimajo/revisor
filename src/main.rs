@@ -1,11 +1,15 @@
-//! anygit — a fast terminal Git client for workspaces with many repositories.
+//! revisor — a fast terminal Git client for workspaces with many repositories.
 
 mod app;
+mod dock;
 mod editor;
+mod explore;
 mod git;
 mod graph;
+mod review;
 mod icons;
 mod syntax;
+mod term;
 mod theme;
 mod tree;
 mod ui;
@@ -20,14 +24,14 @@ use std::io::{Write, stdout};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "anygit — Git for multi-repository workspaces
+const USAGE: &str = "revisor — Git for multi-repository workspaces
 
 USAGE:
-    anygit [PATH | FILE.code-workspace]... [--depth N] [--theme NAME]
-    anygit themes                    List available color themes
-    anygit theme-install FILE.toml   Install a theme into ~/.config/anygit/themes
-    anygit theme-export NAME         Print a theme as TOML (a starting point for your own)
-    anygit update [--check]          Update to the latest release (--check: only report)
+    revisor [PATH | FILE.code-workspace]... [--depth N] [--theme NAME]
+    revisor themes                    List available color themes
+    revisor theme-install FILE.toml   Install a theme into ~/.config/revisor/themes
+    revisor theme-export NAME         Print a theme as TOML (a starting point for your own)
+    revisor update [--check]          Update to the latest release (--check: only report)
 
 Each PATH is a repository or a folder scanned for repositories (default: the
 current directory). VSCode .code-workspace files are supported.
@@ -56,7 +60,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("anygit {}", env!("CARGO_PKG_VERSION"));
+                println!("revisor {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "--depth" => depth = args.next().and_then(|d| d.parse().ok()).unwrap_or(depth),
@@ -73,11 +77,11 @@ fn main() -> Result<()> {
             }
             "theme-install" if paths.is_empty() => {
                 let Some(f) = args.next() else {
-                    eprintln!("usage: anygit theme-install FILE.toml");
+                    eprintln!("usage: revisor theme-install FILE.toml");
                     std::process::exit(2);
                 };
                 match theme::install(&PathBuf::from(&f)) {
-                    Ok(n) => println!("Installed theme '{n}'. Select it with 'T' inside anygit or `anygit --theme {n}`."),
+                    Ok(n) => println!("Installed theme '{n}'. Select it with 'T' inside revisor or `revisor --theme {n}`."),
                     Err(e) => {
                         eprintln!("error: {e}");
                         std::process::exit(1);
@@ -108,7 +112,7 @@ fn main() -> Result<()> {
     let wanted = theme_arg.clone().or_else(theme::load_config_theme);
     if let Some(t) = wanted {
         if !theme::set(&t) {
-            eprintln!("warning: unknown theme '{t}', using default (see `anygit themes`)");
+            eprintln!("warning: unknown theme '{t}', using default (see `revisor themes`)");
             std::thread::sleep(Duration::from_millis(800));
         }
     }
@@ -176,25 +180,25 @@ fn restart(exe: &std::path::Path) {
     {
         use std::os::unix::process::CommandExt;
         let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec();
-        eprintln!("anygit: could not restart {}: {err}", exe.display());
+        eprintln!("revisor: could not restart {}: {err}", exe.display());
     }
 }
 
-/// `anygit update [--check]`
+/// `revisor update [--check]`
 fn cli_update(check_only: bool) -> i32 {
     let cur = update::current_version();
-    println!("anygit {cur}: checking https://github.com/{} for updates…", update::REPO);
+    println!("revisor {cur}: checking https://github.com/{} for updates…", update::REPO);
     match update::check_latest() {
         Ok(None) => {
             println!("Up to date.");
             0
         }
         Ok(Some(r)) if check_only => {
-            println!("anygit {} is available: {}\nRun `anygit update` to install it.", r.version, r.url);
+            println!("revisor {} is available: {}\nRun `revisor update` to install it.", r.version, r.url);
             0
         }
         Ok(Some(r)) => {
-            println!("Installing anygit {}…", r.version);
+            println!("Installing revisor {}…", r.version);
             match update::install(&r) {
                 Ok(p) => {
                     println!("Updated {} to {}.", p.display(), r.version);
@@ -269,9 +273,9 @@ fn run_foreground(terminal: &mut DefaultTerminal, app: &mut app::App, fg: app::F
     let status = std::process::Command::new("sh").arg("-c").arg(format!("{} \"$@\"", fg.program)).arg("sh").args(&fg.args).current_dir(&fg.dir).status();
     if fg.pause || status.as_ref().map(|s| !s.success()).unwrap_or(true) {
         if let Err(e) = &status {
-            eprintln!("anygit: failed to run {}: {e}", fg.program);
+            eprintln!("revisor: failed to run {}: {e}", fg.program);
         }
-        print!("\n[anygit] Press Enter to return…");
+        print!("\n[revisor] Press Enter to return…");
         let _ = stdout().flush();
         let mut s = String::new();
         let _ = std::io::stdin().read_line(&mut s);

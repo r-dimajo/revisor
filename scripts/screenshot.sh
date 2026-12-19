@@ -7,13 +7,13 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-SOCK=anygit-shots-$$
+SOCK=revisor-shots-$$
 trap 'tmux -L $SOCK kill-server 2>/dev/null || true; rm -rf "$WORK"' EXIT
 
 cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"
 cargo build --release --quiet --manifest-path "$ROOT/scripts/ansi2png/Cargo.toml"
 target_dir() { cargo metadata --format-version 1 --no-deps --manifest-path "$1" | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p'; }
-ANYGIT="$(target_dir "$ROOT/Cargo.toml")/release/anygit"
+REVISOR="$(target_dir "$ROOT/Cargo.toml")/release/revisor"
 ANSI2PNG="$(target_dir "$ROOT/scripts/ansi2png/Cargo.toml")/release/ansi2png"
 
 "$ROOT/scripts/demo-workspace.sh" "$WORK/work" >/dev/null
@@ -24,8 +24,8 @@ shot() {
   shift 4
   rm -rf "$WORK/work" && "$ROOT/scripts/demo-workspace.sh" "$WORK/work" >/dev/null
   tmux -L $SOCK -f /dev/null new-session -d -s shot -x "$cols" -y "$rows" \
-    -e COLORTERM=truecolor -e XDG_CONFIG_HOME="$WORK/config" -e ANYGIT_NO_UPDATE_CHECK=1 \
-    "cd '$WORK/work' && '$ANYGIT' --icons dots --theme $theme"
+    -e COLORTERM=truecolor -e XDG_CONFIG_HOME="$WORK/config" -e REVISOR_NO_UPDATE_CHECK=1 \
+    "cd '$WORK/work' && '$REVISOR' --icons dots --theme $theme"
   sleep 2.5
   for k in "$@"; do
     case $k in
@@ -37,12 +37,12 @@ shot() {
   sleep 1.5
   tmux -L $SOCK capture-pane -t shot -e -p >"$WORK/$name.ans"
   tmux -L $SOCK kill-server
-  "$ANSI2PNG" "$WORK/$name.ans" "$ROOT/docs/$name.png" "$cols" "$rows" 18 "anygit — ~/work"
+  "$ANSI2PNG" "$WORK/$name.ans" "$ROOT/docs/$name.png" "$cols" "$rows" 18 "revisor — ~/work"
   echo "docs/$name.png"
 }
 
 mkdir -p "$ROOT/docs"
 # Overview: four repositories, the graph, and a changed file in the file view.
-shot screenshot 150 42 dark-modern 2 j j j j j 3
+shot screenshot 150 42 dark-modern 2 j j j j r j 3
 # Reviewing an AI change in the file view (inline diff, folded regions, Stage/Revert).
 shot editor 150 42 tokyo-night 2 j j j j j Enter

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Create a small multi-repository workspace to try anygit (and to take the
+# Create a small multi-repository workspace to try revisor (and to take the
 # README screenshots): a Rust API, a TypeScript web app, infrastructure scripts
 # and docs, with branches, merges, tags, a remote, and uncommitted
 # "AI-generated" changes waiting for review.
 #
-#   scripts/demo-workspace.sh [DIR]     (default: /tmp/anygit-demo)
-#   anygit DIR
+#   scripts/demo-workspace.sh [DIR]     (default: /tmp/revisor-demo)
+#   revisor DIR
 set -euo pipefail
 
-DIR=${1:-/tmp/anygit-demo}
+DIR=${1:-/tmp/revisor-demo}
 rm -rf "$DIR"
 mkdir -p "$DIR/.remotes"
 cd "$DIR"
@@ -319,7 +319,7 @@ cat > index.md <<'EOF'
 - **infra**: deployment
 EOF
 git add -A && commit "Workspace overview"
-printf '\n## Getting started\n\nRun `anygit` in this folder.\n' >> index.md
+printf '\n## Getting started\n\nRun `revisor` in this folder.\n' >> index.md
 cd ..
 
-echo "Demo workspace ready: anygit $DIR"
+echo "Demo workspace ready: revisor $DIR"

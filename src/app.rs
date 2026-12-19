@@ -17,19 +17,13 @@ const PAGE: usize = 1000;
 // Types
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pane {
-    Repos,
-    Scm,
-    Graph,
-    Diff,
-}
+/// The views of the layout; `Pane::Changes` is the file view / diff.
+pub use crate::dock::View as Pane;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Split {
-    Side,
-    ReposScm,
-    GraphDiff,
+    /// A border of the dock layout.
+    Dock(crate::dock::Border),
     /// Graph table column edge: 0 graph|description, 1 date, 2 author, 3 commit.
     Col(usize),
 }
@@ -56,7 +50,7 @@ pub enum BarAct {
     Quit,
     Save,
     Done,
-    Beside,
+    Close,
     SideBar,
     Zoom,
     ResetLayout,
@@ -79,13 +73,6 @@ pub enum Tool {
     Fetch,
     Pull,
     Push,
-}
-
-/// Tabs of the bottom-right panel (like VSCode's panel).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Bottom {
-    Changes,
-    Output,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +159,14 @@ pub enum HunkAct {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     Pane(Pane),
+    /// A file tab of the editor, and its close button.
+    EdTab(usize),
+    EdTabClose(usize),
+    ExpRow(usize),
+    SearchRow(usize),
+    SearchField(crate::explore::SField),
+    /// Search options: 0 case, 1 whole word, 2 regex, 3 all repositories.
+    SearchOpt(u8),
     Splitter(Split),
     RepoRow(usize),
     AddRepo,
@@ -181,6 +176,8 @@ pub enum Hit {
     State(StateBtn),
     ScmRow(usize),
     ScmRowBtn(usize, ScmBtn),
+    /// The "reviewed" checkbox of a Source Control row.
+    ScmReviewed(usize),
     Tool(Tool),
     GraphRow(usize),
     GraphRef(usize, usize),
@@ -190,7 +187,8 @@ pub enum Hit {
     DetailArea,
     LoadMore,
     FindBox,
-    BottomTab(Bottom),
+    /// A tab of a group: click focuses it, dragging moves the view.
+    Tab(Pane),
     Out(OutBtn),
     MenuItem(usize),
     MenuArea,
@@ -216,8 +214,8 @@ pub enum Hit {
     Bar(BarAct),
     /// Text of the OUTPUT panel (select lines with the mouse).
     OutputBody,
-    /// The "×" of a pane title: hide that pane.
-    HidePane(u8),
+    /// The "×" of a group: close its view.
+    CloseView(Pane),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,6 +264,10 @@ pub enum After {
 }
 
 pub enum Msg {
+    /// Output of the TERMINAL view's shell (None: it exited).
+    Term(crate::term::Chunk),
+    Files { repo: u64, stamp: u64, result: Result<Vec<String>, String> },
+    Grep { generation: u64, result: Result<(Vec<crate::explore::FileHits>, bool), String> },
     Status { repo: u64, result: Result<Status, String> },
     Log { repo: u64, generation: u64, result: Result<LogData, String> },
     Details { repo: u64, id: String, result: Result<Details, String> },
@@ -327,13 +329,17 @@ pub struct Repo {
     pub view: GraphView,
     pub scm: ScmView,
     pub busy: Vec<String>,
+    /// Files ticked as reviewed (Source Control checkboxes).
+    pub reviewed: crate::review::Reviewed,
 }
 
 impl Repo {
     fn new(id: u64, path: PathBuf) -> Self {
         let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
         let git_dir = git::absolute_git_dir(&path).unwrap_or_else(|| path.join(".git"));
+        let reviewed = crate::review::Reviewed::load(&path, &git_dir);
         Repo {
+            reviewed,
             id,
             path,
             name,
@@ -377,8 +383,8 @@ impl Repo {
 #[derive(Default, Clone, Copy)]
 pub struct Areas {
     pub main: Rect,
-    /// Column holding the graph and the changes (for dragging their border).
-    pub right: Rect,
+    /// Group rectangle of each view on screen (empty when not shown), by `View::number() - 1`.
+    pub views: [Rect; 8],
     pub repos: Rect,
     pub scm: Rect,
     pub graph: Rect,
@@ -445,21 +451,20 @@ pub struct App {
     pub graph_cols: [u16; 4],
     /// Column adjusted by the keyboard in resize mode (Graph pane).
     pub col_target: usize,
-    pub last_left: Pane,
-    pub last_right: Pane,
     pub mode: Mode,
     pub editing: Editing,
-    pub side: f32,
-    /// Panes switched off (indexed like `PANES`).
-    pub hidden: [bool; 4],
+    /// The pane layout: groups of tabbed views (see dock.rs).
+    pub dock: crate::dock::Dock,
+    /// Where the groups are on screen (set while drawing).
+    pub placed: crate::dock::Placed,
+    /// A tab being dragged: view, where the press was, and whether it moved yet.
+    pub tab_drag: Option<(Pane, u16, u16, bool)>,
+    /// Where the dragged tab would land, and the area to highlight.
+    pub drop_target: Option<(crate::dock::Drop, Rect)>,
+    /// While drawing a group: the x where its tabs end (views add their title after).
+    pub tabs_end: u16,
     /// First line shown in the help popup.
     pub help_scroll: u16,
-    /// CHANGES to the right of the graph instead of below it.
-    pub beside: bool,
-    /// Share of the right column's width that CHANGES gets when beside the graph.
-    pub diff_w: f32,
-    pub repos_h: f32,
-    pub diff_h: f32,
     pub maximized: Option<Pane>,
     pub areas: Areas,
     pub hits: Vec<(Rect, Hit)>,
@@ -472,7 +477,6 @@ pub struct App {
     pub diff: DiffView,
     pub toast: Option<Toast>,
     pub foreground: Option<Foreground>,
-    pub bottom: Bottom,
     pub out: OutputView,
     pub should_quit: bool,
     /// Theme active before the picker opened (restored on cancel).
@@ -486,6 +490,10 @@ pub struct App {
     pub root: PathBuf,
     last_click: Option<(Instant, u16, u16)>,
     tx: Sender<Msg>,
+    /// The shell of the TERMINAL view, started when the view first shows.
+    pub term: Option<crate::term::Terminal>,
+    pub explorer: crate::explore::Explorer,
+    pub search: crate::explore::Search,
     rx: Receiver<Msg>,
     diff_generation: u64,
     /// The file view (shown in the CHANGES tab while open).
@@ -494,6 +502,16 @@ pub struct App {
     pub parked: Vec<Editor>,
     /// Show changes as a classic patch instead of the file view.
     pub patch_view: bool,
+    /// The editor shows a file opened to read it (Files, Search) rather than to
+    /// review its changes (Source Control, Graph): each way keeps its own view
+    /// settings, remembered across files and repositories.
+    pub browsing: bool,
+    /// Set by the Files and Search views just before opening a file.
+    open_browse: bool,
+    pub view_prefs: [ViewPrefs; 2],
+    /// Files open in the editor, as tabs; `ed_tab` is the one shown.
+    pub ed_tabs: Vec<EdTab>,
+    pub ed_tab: usize,
     /// Pane that Esc returns to from the file view.
     editor_back: Pane,
     /// Mouse drag selecting text in the editor.
@@ -505,7 +523,7 @@ pub struct App {
     /// A newer release found on GitHub.
     pub update: Option<crate::update::Release>,
     pub update_running: bool,
-    /// Re-exec anygit after quitting (after a self-update).
+    /// Re-exec revisor after quitting (after a self-update).
     pub restart: bool,
 }
 
@@ -543,17 +561,17 @@ impl App {
                 .unwrap_or(DEFAULT_COLS),
             col_target: 1,
             tree_view: crate::theme::config_get("file_view").and_then(|v| v.as_str().map(|s| s != "list")).unwrap_or(true),
-            last_left: Pane::Repos,
-            last_right: Pane::Graph,
             mode: Mode::Normal,
             editing: Editing::None,
-            side: 0.28,
-            hidden: [false; 4],
+            dock: crate::dock::Dock::standard(),
+            placed: Default::default(),
+            tab_drag: None,
+            drop_target: None,
+            tabs_end: 0,
+            term: None,
+            explorer: Default::default(),
+            search: Default::default(),
             help_scroll: 0,
-            beside: false,
-            diff_w: 0.5,
-            repos_h: 0.30,
-            diff_h: 0.38,
             maximized: None,
             areas: Areas::default(),
             hits: vec![],
@@ -566,7 +584,6 @@ impl App {
             diff: DiffView { title: String::new(), repo: None, target: None, lines: vec![], scroll: 0, hscroll: 0, generation: 0, loading: false, error: None },
             toast: None,
             foreground: None,
-            bottom: Bottom::Changes,
             out: OutputView { follow: true, ..Default::default() },
             should_quit: false,
             theme_orig: None,
@@ -582,6 +599,11 @@ impl App {
             editor: None,
             parked: vec![],
             patch_view: false,
+            browsing: false,
+            open_browse: false,
+            view_prefs: ViewPrefs::load(),
+            ed_tabs: vec![],
+            ed_tab: 0,
             editor_back: Pane::Scm,
             editor_drag: false,
             clipboard: String::new(),
@@ -801,6 +823,44 @@ impl App {
 
     fn on_msg(&mut self, m: Msg) {
         match m {
+            Msg::Term(Some(bytes)) => {
+                if let Some(t) = self.term.as_mut() {
+                    t.feed(&bytes);
+                }
+            }
+            Msg::Files { repo, stamp, result } => {
+                self.explorer.loading = false;
+                if self.explorer.repo == Some(repo) {
+                    self.explorer.stamp = stamp;
+                    match result {
+                        Ok(f) => {
+                            self.explorer.error = None;
+                            self.explorer.set_files(f);
+                        }
+                        Err(e) => self.explorer.error = Some(e),
+                    }
+                }
+            }
+            Msg::Grep { generation, result } => {
+                if generation == self.search.generation {
+                    self.search.running = false;
+                    match result {
+                        Ok((f, cut)) => {
+                            self.search.error = None;
+                            self.search.set_results(f, cut);
+                        }
+                        Err(e) => {
+                            self.search.error = Some(e);
+                            self.search.set_results(vec![], false);
+                        }
+                    }
+                }
+            }
+            Msg::Term(None) => {
+                if let Some(t) = self.term.as_mut() {
+                    t.exited = true;
+                }
+            }
             Msg::Status { repo, result } => {
                 let Some(i) = self.idx(repo) else { return };
                 let r = &mut self.repos[i];
@@ -815,6 +875,11 @@ impl App {
                                 let m: String = m.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
                                 r.scm.msg.set_text(m.trim_end());
                             }
+                        }
+                        // Reviewed marks end when the file changes again or has no changes left.
+                        if r.reviewed.count() > 0 {
+                            let changed: std::collections::HashSet<&str> = st.staged.iter().chain(&st.unstaged).chain(&st.conflicts).map(|f| f.path.as_str()).collect();
+                            r.reviewed.prune(&changed);
                         }
                         r.status = Some(st);
                         r.status_err = None;
@@ -909,10 +974,10 @@ impl App {
                     if manual {
                         self.update_dialog();
                     } else {
-                        self.toast(format!("anygit {} is available: press U to update", r.version), false);
+                        self.toast(format!("revisor {} is available: press U to update", r.version), false);
                     }
                 }
-                Ok(None) if manual => self.toast(format!("anygit {} is up to date", crate::update::current_version()), false),
+                Ok(None) if manual => self.toast(format!("revisor {} is up to date", crate::update::current_version()), false),
                 Err(e) if manual => self.toast(format!("Update check failed: {e}"), true),
                 _ => {}
             },
@@ -921,7 +986,7 @@ impl App {
                 match result {
                     Ok(path) => {
                         let v = self.update.take().map(|r| r.version).unwrap_or_default();
-                        let msg = format!("anygit {v} was installed to {}.\nRestart now to use it? (Unsaved editor changes are asked about first.)", path.display());
+                        let msg = format!("revisor {v} was installed to {}.\nRestart now to use it? (Unsaved editor changes are asked about first.)", path.display());
                         self.dialog = Some(Dialog::new("Update installed", msg).ok("Restart", |app, _| {
                             app.restart = true;
                             app.quit();
@@ -1207,7 +1272,7 @@ impl App {
             DiffTarget::Revs { base: d.base.clone(), rev: d.id.clone(), path: f.path.clone(), orig: f.orig.clone() }
         };
         let title = if d.id == UNCOMMITTED { format!("{} (Uncommitted)", f.path) } else { format!("{} ({})", f.path, short(&d.id)) };
-        self.bottom = Bottom::Changes;
+        self.show_beside(Pane::Changes);
         self.show_file(i, target, f.code, title, None);
     }
 
@@ -1321,6 +1386,71 @@ impl App {
         self.dialog = Some(d);
     }
 
+    /// Paths of the files a Source Control row stands for (a group, a folder, a file).
+    fn scm_row_paths(&self, row: &ScmRow) -> Vec<String> {
+        let Some(st) = self.repo().and_then(|r| r.status.as_ref()) else { return vec![] };
+        match row {
+            ScmRow::Header(g) => st.group(*g).iter().map(|f| f.path.clone()).collect(),
+            ScmRow::Dir(g, p, _, _) => {
+                let prefix = format!("{p}/");
+                st.group(*g).iter().filter(|f| f.path.starts_with(&prefix)).map(|f| f.path.clone()).collect()
+            }
+            ScmRow::File(g, k, _) => st.group(*g).get(*k).map(|f| vec![f.path.clone()]).unwrap_or_default(),
+        }
+    }
+
+    /// Tick or untick "reviewed" on a row (all its files: ticked unless all already are).
+    fn toggle_reviewed(&mut self, row: &ScmRow) {
+        let paths = self.scm_row_paths(row);
+        self.set_reviewed(paths);
+    }
+
+    fn set_reviewed(&mut self, paths: Vec<String>) {
+        let Some(r) = self.repo_mut() else { return };
+        if paths.is_empty() {
+            return;
+        }
+        let on = !paths.iter().all(|p| r.reviewed.is(p));
+        r.reviewed.set(&paths, on);
+        self.dirty = true;
+    }
+
+    /// Alt+V in the file view: tick the open file and go to the next one not reviewed.
+    fn editor_mark_reviewed(&mut self) {
+        let Some(e) = self.editor.as_ref() else { return };
+        if !matches!(e.src, Rev::Work | Rev::Index) {
+            return self.toast("Only changed files can be marked as reviewed", false);
+        }
+        let (repo, path) = (e.repo, e.path.clone());
+        let Some(i) = self.idx(repo) else { return };
+        let r = &mut self.repos[i];
+        let on = !r.reviewed.is(&path);
+        r.reviewed.set(std::slice::from_ref(&path), on);
+        if !on {
+            return self.toast(format!("{path}: no longer reviewed"), false);
+        }
+        // Next file not reviewed yet, across repositories, after this one.
+        let files = self.review_files();
+        let cur = files.iter().position(|(k, p, _)| self.repos[*k].id == repo && *p == path).unwrap_or(0);
+        let n = files.len();
+        let next = (1..=n).map(|d| files[(cur + d) % n.max(1)].clone()).find(|(k, p, _)| !self.repos[*k].reviewed.is(p));
+        match next {
+            Some((k, p, code)) => {
+                self.toast(format!("✓ {path} reviewed"), false);
+                if self.active != k {
+                    self.set_active(k);
+                }
+                let target = DiffTarget::Working { path: p.clone(), staged: false, untracked: code == 'U' };
+                self.show_file(k, target, code, format!("{p} (Working Tree)"), None);
+                self.scm_reveal(&p);
+                if let Some(e) = self.editor.as_mut().filter(|e| e.path == p && e.base.is_none()) {
+                    e.land = Some(true);
+                }
+            }
+            None => self.toast(format!("✓ {path} reviewed · nothing left to review"), false),
+        }
+    }
+
     pub fn scm_button(&mut self, row: ScmRow, btn: ScmBtn) {
         let Some(st) = self.repo().and_then(|r| r.status.clone()) else { return };
         match row {
@@ -1352,7 +1482,7 @@ impl App {
     /// Show a Source Control file in the file view (without moving the focus).
     pub fn open_scm_diff(&mut self, row: &ScmRow) {
         let Some((g, f)) = self.scm_entry(row) else { return };
-        self.bottom = Bottom::Changes;
+        self.show_beside(Pane::Changes);
         let staged = g == Group::Staged;
         let title = format!("{} ({})", f.path, if staged { "Index" } else if f.code == 'U' { "Untracked" } else { "Working Tree" });
         let target = DiffTarget::Working { path: f.path.clone(), staged, untracked: f.code == 'U' };
@@ -1603,6 +1733,9 @@ impl App {
 
     pub fn scm_menu(&mut self, row: ScmRow, x: u16, y: u16) {
         let view_label = if self.tree_view { "View as List" } else { "View as Tree" };
+        let paths = self.scm_row_paths(&row);
+        let all_reviewed = !paths.is_empty() && self.repo().is_some_and(|r| paths.iter().all(|p| r.reviewed.is(p)));
+        let rv = MenuItem { checked: Some(all_reviewed), hint: "r".into(), enabled: !paths.is_empty(), ..item("Reviewed", move |app| app.set_reviewed(paths)) };
         match row.clone() {
             ScmRow::Header(g) | ScmRow::Dir(g, ..) => {
                 let what = if matches!(row, ScmRow::Dir(..)) { "in Folder" } else { "All Changes" };
@@ -1623,6 +1756,7 @@ impl App {
                     items.push(item("Copy Path", move |app| app.copy(p)));
                 }
                 items.push(MenuItem::sep());
+                items.push(rv);
                 items.push(item(view_label, |app| app.toggle_tree_view()));
                 self.menu = Some(Menu::new(x, y, items));
             }
@@ -1638,6 +1772,7 @@ impl App {
                     item("Open Changes", move |app| app.open_scm_diff(&r0)),
                     MenuItem { hint: "e".into(), ..item("Open and Focus", move |app| {
                         app.open_scm_diff(&r6);
+                        app.pin_tab();
                         app.focus_editor();
                     }) },
                     MenuItem { enabled: !deleted, ..item("Open in External Editor", move |app| app.open_external(dir, id, abs, 1, 1)) },
@@ -1657,6 +1792,7 @@ impl App {
                     items.push(item("Add to .gitignore", move |app| app.add_to_gitignore(&p)));
                 }
                 items.push(MenuItem::sep());
+                items.push(rv);
                 items.push(item("Copy Path", move |app| app.copy(path)));
                 items.push(item(view_label, |app| app.toggle_tree_view()));
                 self.menu = Some(Menu::new(x, y, items));
@@ -2186,6 +2322,23 @@ impl App {
             }
             return;
         }
+        if self.focus == Pane::Search && self.menu.is_none() {
+            if let Some(f) = self.search.field {
+                let e = match f {
+                    crate::explore::SField::Query => &mut self.search.query,
+                    crate::explore::SField::Include => &mut self.search.include,
+                };
+                e.insert_str(&s.replace('\n', " "));
+                self.run_search();
+                return;
+            }
+        }
+        if self.focus == Pane::Terminal && self.menu.is_none() {
+            if let Some(t) = self.term.as_mut() {
+                t.paste(s);
+            }
+            return;
+        }
         if self.editor_focused() && self.menu.is_none() {
             if let Some(e) = self.editor.as_mut() {
                 match e.find.as_mut() {
@@ -2242,15 +2395,38 @@ impl App {
             }
             return;
         }
+        // Editor tabs: Ctrl+PageUp / Ctrl+PageDown (Alt+, / Alt+. where the terminal eats those).
+        match k.code {
+            KeyCode::PageUp if ctrl => return self.cycle_tab(-1),
+            KeyCode::PageDown if ctrl => return self.cycle_tab(1),
+            KeyCode::Char(',') if alt => return self.cycle_tab(-1),
+            KeyCode::Char('.') if alt => return self.cycle_tab(1),
+            _ => {}
+        }
         if self.editor_focused() && self.mode == Mode::Normal && !self.editor_global_key(&k) {
             return self.editor_key(k);
+        }
+        // Typing in the search fields: only Alt+1-8 / Alt+hjkl leave.
+        if self.focus == Pane::Search && self.search.field.is_some() && self.mode == Mode::Normal {
+            let escape = alt && matches!(k.code, KeyCode::Char('1'..='8' | 'h' | 'j' | 'k' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
+            if !escape && !(ctrl && k.code == KeyCode::Char('c')) {
+                return self.search_key(k);
+            }
+        }
+        // The terminal gets every key but Alt+1-8 and Alt+h/j/k/l / arrows,
+        // which move the focus out of it.
+        if self.focus == Pane::Terminal && self.mode == Mode::Normal {
+            let escape = alt && matches!(k.code, KeyCode::Char('1'..='8' | 'h' | 'j' | 'k' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
+            if !escape {
+                return self.terminal_key(k);
+            }
         }
         if ctrl && k.code == KeyCode::Char('c') {
             if self.editing == Editing::Message {
                 self.editing = Editing::None;
                 return;
             }
-            if self.focus == Pane::Diff && self.bottom == Bottom::Output && self.out.sel.is_some() {
+            if self.focus == Pane::Output && self.out.sel.is_some() {
                 return self.copy_output(None);
             }
             return self.quit();
@@ -2273,7 +2449,7 @@ impl App {
         // zellij-style global bindings (work even while typing)
         if alt {
             match k.code {
-                KeyCode::Char(c @ '1'..='5') => return self.goto_section(c as u8 - b'0'),
+                KeyCode::Char(c @ '1'..='8') => return self.goto_section(c as u8 - b'0'),
                 KeyCode::Char('h') | KeyCode::Left => return self.focus_dir('h'),
                 KeyCode::Char('l') | KeyCode::Right => return self.focus_dir('l'),
                 KeyCode::Char('j') | KeyCode::Down => return self.focus_dir('j'),
@@ -2312,12 +2488,23 @@ impl App {
             Editing::None => {}
         }
 
+        // Letters Files and Search use for themselves.
+        let own = !alt
+            && !ctrl
+            && match self.focus {
+                Pane::Explorer => matches!(k.code, KeyCode::Char('.' | '-' | '/')),
+                Pane::Search => matches!(k.code, KeyCode::Char('i' | '/' | 'v' | '-')),
+                _ => false,
+            };
+        if own {
+            return if self.focus == Pane::Explorer { self.explorer_key(k) } else { self.search_key(k) };
+        }
         match k.code {
             KeyCode::Char('q') => self.quit(),
             KeyCode::Char('?') => self.open_help(),
-            KeyCode::Char(c @ '1'..='5') => self.goto_section(c as u8 - b'0'),
+            KeyCode::Char(c @ '1'..='8') => self.goto_section(c as u8 - b'0'),
             KeyCode::Char('m') | KeyCode::Char('.') | KeyCode::Menu => self.context_menu(),
-            KeyCode::Char('v') if self.focus != Pane::Diff => self.toggle_tree_view(),
+            KeyCode::Char('v') if self.focus != Pane::Changes => self.toggle_tree_view(),
             KeyCode::Char('I') => self.icon_menu(self.areas.main.x + 2, self.areas.main.y + 1),
             KeyCode::Tab => self.cycle_focus(1),
             KeyCode::BackTab => self.cycle_focus(-1),
@@ -2342,8 +2529,8 @@ impl App {
             KeyCode::Char('R') => self.refresh_all(),
             KeyCode::Char('z') => self.toggle_max(),
             KeyCode::Char('O') => {
-                if self.bottom == Bottom::Output && self.focus == Pane::Diff {
-                    self.bottom = Bottom::Changes;
+                if self.focus == Pane::Output {
+                    self.set_focus(Pane::Changes);
                 } else {
                     self.show_output();
                 }
@@ -2363,9 +2550,12 @@ impl App {
                 Pane::Repos => self.repos_key(k),
                 Pane::Scm => self.scm_key(k),
                 Pane::Graph => self.graph_key(k),
-                Pane::Diff if self.bottom == Bottom::Output => self.output_key(k),
-                Pane::Diff if self.show_editor() => {}
-                Pane::Diff => self.diff_key(k),
+                Pane::Output => self.output_key(k),
+                Pane::Changes if self.show_editor() => {}
+                Pane::Changes => self.diff_key(k),
+                Pane::Explorer => self.explorer_key(k),
+                Pane::Search => self.search_key(k),
+                Pane::Terminal => self.terminal_key(k),
             },
         }
     }
@@ -2475,6 +2665,7 @@ impl App {
             KeyCode::Char('e') | KeyCode::Enter if !ctrl && matches!(cur, Some(ScmRow::File(..))) => {
                 if let Some(row) = cur {
                     self.open_scm_diff(&row);
+                    self.pin_tab();
                     self.focus_editor();
                 }
             }
@@ -2487,6 +2678,11 @@ impl App {
                 }
             }
             KeyCode::Char('a') => self.scm_group_action(Group::Changes, ScmBtn::Stage),
+            KeyCode::Char('r') => {
+                if let Some(row) = cur.clone() {
+                    self.toggle_reviewed(&row);
+                }
+            }
             KeyCode::Char('u') => self.scm_group_action(Group::Staged, ScmBtn::Unstage),
             KeyCode::Enter => match cur {
                 Some(ScmRow::Header(g)) => self.toggle_group(g),
@@ -2635,7 +2831,8 @@ impl App {
                 match (k.code, open_file) {
                     (KeyCode::Enter, Some(f)) => {
                         self.open_detail_file(f);
-                        self.set_focus(Pane::Diff);
+                        self.pin_tab();
+                        self.focus_editor();
                     }
                     _ => self.toggle_expand(sel),
                 }
@@ -2844,29 +3041,18 @@ impl App {
     }
 
     fn resize_key(&mut self, k: KeyEvent) {
+        use crate::dock::Dir;
         let step = 0.02;
-        let left = matches!(self.focus, Pane::Repos | Pane::Scm);
         match k.code {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('q') => {
                 self.mode = Mode::Normal;
                 self.save_layout();
             }
-            KeyCode::Char('h') | KeyCode::Left => self.side = (self.side - step).clamp(0.1, 0.8),
-            KeyCode::Char('l') | KeyCode::Right => self.side = (self.side + step).clamp(0.1, 0.8),
-            KeyCode::Char('k') | KeyCode::Up => {
-                if left {
-                    self.repos_h = (self.repos_h - step).clamp(0.08, 0.85);
-                } else {
-                    self.diff_h = (self.diff_h + step).clamp(0.08, 0.9);
-                }
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if left {
-                    self.repos_h = (self.repos_h + step).clamp(0.08, 0.85);
-                } else {
-                    self.diff_h = (self.diff_h - step).clamp(0.08, 0.9);
-                }
-            }
+            // Move the focused group's right / bottom border (its left / top one at the edge).
+            KeyCode::Char('h') | KeyCode::Left => self.dock.grow(self.focus, Dir::Row, -step),
+            KeyCode::Char('l') | KeyCode::Right => self.dock.grow(self.focus, Dir::Row, step),
+            KeyCode::Char('k') | KeyCode::Up => self.dock.grow(self.focus, Dir::Col, -step),
+            KeyCode::Char('j') | KeyCode::Down => self.dock.grow(self.focus, Dir::Col, step),
             KeyCode::Char('+') | KeyCode::Char('=') => self.grow(step),
             KeyCode::Char('-') => self.grow(-step),
             KeyCode::Tab => self.cycle_focus(1),
@@ -2888,32 +3074,8 @@ impl App {
 
     /// Grow (or shrink) the focused pane in both directions.
     fn grow(&mut self, d: f32) {
-        match self.focus {
-            Pane::Repos => {
-                self.side = (self.side + d).clamp(0.1, 0.8);
-                self.repos_h = (self.repos_h + d).clamp(0.08, 0.85);
-            }
-            Pane::Scm => {
-                self.side = (self.side + d).clamp(0.1, 0.8);
-                self.repos_h = (self.repos_h - d).clamp(0.08, 0.85);
-            }
-            Pane::Graph if self.beside => {
-                self.side = (self.side - d).clamp(0.1, 0.8);
-                self.diff_w = (self.diff_w - d).clamp(0.1, 0.9);
-            }
-            Pane::Diff if self.beside => {
-                self.side = (self.side - d).clamp(0.1, 0.8);
-                self.diff_w = (self.diff_w + d).clamp(0.1, 0.9);
-            }
-            Pane::Graph => {
-                self.side = (self.side - d).clamp(0.1, 0.8);
-                self.diff_h = (self.diff_h - d).clamp(0.08, 0.9);
-            }
-            Pane::Diff => {
-                self.side = (self.side - d).clamp(0.1, 0.8);
-                self.diff_h = (self.diff_h + d).clamp(0.08, 0.9);
-            }
-        }
+        self.dock.grow(self.focus, crate::dock::Dir::Row, d);
+        self.dock.grow(self.focus, crate::dock::Dir::Col, d);
         if self.mode != Mode::Resize {
             self.save_layout();
         }
@@ -2931,14 +3093,9 @@ impl App {
             self.editing = Editing::None;
         }
         if !self.visible(p) {
-            self.hidden[pane_index(p)] = false;
-            self.save_layout();
+            self.reveal(p);
         }
         self.focus = p;
-        match p {
-            Pane::Repos | Pane::Scm => self.last_left = p,
-            _ => self.last_right = p,
-        }
         if let Some(m) = self.maximized {
             if m != p {
                 self.maximized = Some(p);
@@ -2948,16 +3105,14 @@ impl App {
 
     /// Move the focus to the visible pane in direction `d` (h j k l), by position on screen.
     fn focus_dir(&mut self, d: char) {
-        let rects = crate::ui::pane_rects(self, self.areas.main);
-        let cur = rects[pane_index(self.focus)];
+        let rects: Vec<(Pane, Rect)> = self.placed.groups.iter().filter_map(|(g, r)| self.dock.group(*g).map(|g| (g.view(), *r))).collect();
+        let Some(cur) = rects.iter().find(|(p, _)| *p == self.focus).map(|(_, r)| *r) else { return };
         let (cx, cy) = (cur.x as i32 + cur.width as i32 / 2, cur.y as i32 + cur.height as i32 / 2);
         let mut best: Option<(i32, Pane)> = None;
-        for (k, r) in rects.iter().enumerate() {
-            let p = PANES[k];
+        for (p, r) in rects {
             if p == self.focus || r.area() == 0 {
                 continue;
             }
-            let (rx, ry) = (r.x as i32 + r.width as i32 / 2, r.y as i32 + r.height as i32 / 2);
             let ok = match d {
                 'h' => r.right() <= cur.x + 1,
                 'l' => r.x + 1 >= cur.right(),
@@ -2967,9 +3122,9 @@ impl App {
             if !ok {
                 continue;
             }
-            // Remembered pane of that column first, then the nearest.
-            let remembered = (d == 'h' && p == self.last_left) || (d == 'l' && p == self.last_right);
-            let dist = (rx - cx).abs() + (ry - cy).abs() - if remembered { 10_000 } else { 0 };
+            // Nearest along the direction, then the most overlapping across it.
+            let (rx, ry) = (r.x as i32 + r.width as i32 / 2, r.y as i32 + r.height as i32 / 2);
+            let dist = if matches!(d, 'h' | 'l') { (rx - cx).abs() * 4 + (ry - cy).abs() } else { (ry - cy).abs() * 4 + (rx - cx).abs() };
             if best.is_none_or(|(b, _)| dist < b) {
                 best = Some((dist, p));
             }
@@ -3037,19 +3192,19 @@ impl App {
         self.menu = Some(m);
     }
 
-    /// htop-style section jump: 1 Repositories, 2 Source Control, 3 Graph, 4 Changes, 5 Output.
+    /// htop-style jump: the number of a view (see `View::number`) focuses it,
+    /// bringing it back if it was closed.
     pub fn goto_section(&mut self, n: u8) {
         self.editing = Editing::None;
-        match n {
-            1 => self.set_focus(Pane::Repos),
-            2 => self.set_focus(Pane::Scm),
-            3 => self.set_focus(Pane::Graph),
-            4 => {
-                self.bottom = Bottom::Changes;
-                self.set_focus(Pane::Diff);
+        match Pane::from_number(n) {
+            Some(Pane::Output) => self.show_output(),
+            Some(Pane::Search) => {
+                self.set_focus(Pane::Search);
+                self.search.field = Some(crate::explore::SField::Query);
+                self.search.query.end();
             }
-            5 => self.show_output(),
-            _ => return,
+            Some(p) => self.set_focus(p),
+            None => return,
         }
         if self.maximized.is_some() {
             self.maximized = Some(self.focus);
@@ -3078,12 +3233,16 @@ impl App {
                 let y = self.areas.graph_list.y + pos.saturating_sub(scroll) as u16;
                 self.graph_menu(sel, self.areas.graph_list.x + 10, y + 1);
             }
-            Pane::Diff if self.bottom == Bottom::Output => self.output_menu(self.areas.diff.x + 4, self.areas.diff.y + 2),
-            Pane::Diff if self.show_editor() => {
+            Pane::Output => {
+                let r = self.areas.of(Pane::Output);
+                self.output_menu(r.x + 4, r.y + 2);
+            }
+            Pane::Explorer | Pane::Search | Pane::Terminal => {}
+            Pane::Changes if self.show_editor() => {
                 let (x, y) = (self.areas.editor_text.x + 2, self.areas.editor_text.y + 1);
                 self.editor_menu(x, y);
             }
-            Pane::Diff => {
+            Pane::Changes => {
                 if self.editor.is_some() {
                     let items = vec![MenuItem { hint: "x".into(), ..item("Show File View", |app| app.toggle_patch_view()) }];
                     self.menu = Some(Menu::new(self.areas.diff.x + 4, self.areas.diff.y + 2, items));
@@ -3167,7 +3326,7 @@ impl App {
             MenuItem { checked: Some(follow), hint: "G".into(), ..item("Follow New Output", |app| app.out_button(OutBtn::Follow)) },
             MenuItem { hint: "x".into(), ..item("Clear", |app| app.out_button(OutBtn::Clear)) },
             MenuItem::sep(),
-            MenuItem { hint: "c".into(), ..item("Back to Changes", |app| app.bottom = Bottom::Changes) },
+            MenuItem { hint: "c".into(), ..item("Back to Changes", |app| app.set_focus(Pane::Changes)) },
         ];
         self.menu = Some(Menu::new(x, y, items).titled("Output"));
     }
@@ -3202,12 +3361,11 @@ impl App {
     }
 
     fn cycle_focus(&mut self, d: i32) {
-        let i = pane_index(self.focus) as i32;
-        for step in 1..=4 {
-            let p = PANES[(i + d * step).rem_euclid(4) as usize];
-            if self.visible(p) {
-                return self.set_focus(p);
-            }
+        let order = self.dock.shown_views();
+        let n = order.len() as i32;
+        let i = order.iter().position(|p| *p == self.focus).unwrap_or(0) as i32;
+        if n > 0 {
+            self.set_focus(order[(i + d).rem_euclid(n) as usize]);
         }
     }
 
@@ -3221,9 +3379,10 @@ impl App {
     }
 
     fn pane_of(&self, x: u16, y: u16) -> Option<Pane> {
-        let p = Position { x, y };
-        let a = &self.areas;
-        [(a.repos, Pane::Repos), (a.scm, Pane::Scm), (a.graph, Pane::Graph), (a.diff, Pane::Diff)].into_iter().find(|(r, _)| r.contains(p)).map(|(_, p)| p)
+        if let Some(m) = self.maximized {
+            return Some(m);
+        }
+        self.placed.group_at(x, y).and_then(|(g, _)| self.dock.group(g)).map(|g| g.view())
     }
 
     fn on_mouse(&mut self, m: MouseEvent) {
@@ -3253,21 +3412,12 @@ impl App {
             MouseEventKind::Down(MouseButton::Right) => self.right_click(x, y),
             MouseEventKind::Drag(MouseButton::Left) if self.editor_drag => self.editor_mouse(x, y, true, false),
             MouseEventKind::Drag(MouseButton::Left) if self.out.dragging => self.output_mouse(y, true, false),
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(s) = self.drag {
-                    let a = self.areas.main;
-                    match s {
-                        Split::Side => self.side = ((x.saturating_sub(a.x) + 1) as f32 / a.width.max(1) as f32).clamp(0.1, 0.8),
-                        Split::ReposScm => self.repos_h = ((y.saturating_sub(a.y) + 1) as f32 / a.height.max(1) as f32).clamp(0.08, 0.85),
-                        Split::GraphDiff if self.beside => {
-                            let rc = self.areas.right;
-                            self.diff_w = (1.0 - (x.saturating_sub(rc.x) + 1) as f32 / rc.width.max(1) as f32).clamp(0.1, 0.9);
-                        }
-                        Split::GraphDiff => self.diff_h = (1.0 - (y.saturating_sub(a.y) + 1) as f32 / a.height.max(1) as f32).clamp(0.08, 0.9),
-                        Split::Col(k) => self.drag_column(k, x),
-                    }
-                }
-            }
+            MouseEventKind::Drag(MouseButton::Left) if self.tab_drag.is_some() => self.drag_tab(x, y),
+            MouseEventKind::Drag(MouseButton::Left) => match self.drag {
+                Some(Split::Dock(b)) => self.dock.drag_border(&b, x, y),
+                Some(Split::Col(k)) => self.drag_column(k, x),
+                None => {}
+            },
             MouseEventKind::Up(_) => {
                 self.editor_drag = false;
                 if std::mem::take(&mut self.out.dragging) && self.out.sel.is_some_and(|(a, b)| a != b) {
@@ -3278,6 +3428,7 @@ impl App {
                     Some(_) => self.save_layout(),
                     None => {}
                 }
+                self.drop_tab();
             }
             MouseEventKind::ScrollDown if self.help => self.help_scroll += 3,
             MouseEventKind::ScrollUp if self.help => self.help_scroll = self.help_scroll.saturating_sub(3),
@@ -3326,24 +3477,25 @@ impl App {
                     r.scm.scroll = add(r.scm.scroll, scm_n.saturating_sub(sl));
                 }
             }
-            Some(Pane::Diff) if self.bottom == Bottom::Output => {
+            Some(Pane::Output) => {
                 if d < 0 {
                     self.out.follow = false;
                 }
                 self.out.scroll = add(self.out.scroll, self.out.lines.len().saturating_sub(1));
             }
-            Some(Pane::Diff) if self.show_editor() => {
+            Some(Pane::Changes) if self.show_editor() => {
                 if let Some(e) = self.editor.as_mut() {
                     e.scroll_by(d as isize);
                 }
             }
-            Some(Pane::Diff) => {
+            Some(Pane::Changes) => {
                 self.diff.scroll = add(self.diff.scroll, self.diff.lines.len().saturating_sub(dl.min(self.diff.lines.len())));
             }
             Some(Pane::Repos) => {
                 let h = self.areas.repos.height.saturating_sub(2) as usize;
                 self.repos_scroll = add(self.repos_scroll, (self.repos.len() + 1).saturating_sub(h));
             }
+            Some(p @ (Pane::Explorer | Pane::Search | Pane::Terminal)) => self.scroll_view(p, d),
             None => {}
         }
     }
@@ -3386,7 +3538,11 @@ impl App {
                 self.save_columns();
             }
             Hit::Splitter(s) => self.drag = Some(s),
-            Hit::Section(n) if self.mode == Mode::Pane => self.toggle_pane(PANES[(n as usize - 1).min(3)]),
+            Hit::Section(n) if self.mode == Mode::Pane => {
+                if let Some(v) = Pane::from_number(n) {
+                    self.toggle_pane(v);
+                }
+            }
             Hit::Section(n) => self.goto_section(n),
             Hit::RepoRow(i) => self.set_active(i),
             Hit::AddRepo => self.add_repo_dialog(),
@@ -3418,8 +3574,39 @@ impl App {
                         }
                         self.toggle_dir(g, &p);
                     }
-                    Some(_) => self.scm_select(i),
+                    Some(_) => {
+                        self.scm_select(i);
+                        if dbl {
+                            self.pin_tab();
+                            self.focus_editor();
+                        }
+                    }
                     None => {}
+                }
+            }
+            // Double-click: open for good (pinned tab) and go there.
+            Hit::ExpRow(i) => {
+                self.explorer.sel = i;
+                self.explorer_open(dbl);
+            }
+            Hit::SearchRow(i) => {
+                self.search.sel = i;
+                self.search.field = None;
+                self.search_open(dbl);
+            }
+            Hit::SearchField(f) => {
+                self.search.field = Some(f);
+                let r = self.areas.of(Pane::Search);
+                let e = match f {
+                    crate::explore::SField::Query => &mut self.search.query,
+                    crate::explore::SField::Include => &mut self.search.include,
+                };
+                e.click(x.saturating_sub(r.x + 3) as usize, 0);
+            }
+            Hit::SearchOpt(o) => self.search_option(o),
+            Hit::ScmReviewed(i) => {
+                if let Some(row) = self.scm_rows().get(i).cloned() {
+                    self.toggle_reviewed(&row);
                 }
             }
             Hit::ScmRowBtn(i, b) => {
@@ -3470,7 +3657,22 @@ impl App {
                 }
                 self.graph_select_no_follow(i);
             }
-            Hit::DetailFile(k) => self.open_detail_file(k),
+            Hit::DetailFile(k) => {
+                // A click on a file means you want to read it: go there.
+                self.open_detail_file(k);
+                self.focus_editor();
+                if dbl {
+                    self.pin_tab();
+                }
+            }
+            Hit::EdTab(k) => {
+                self.switch_tab(k);
+                if dbl {
+                    self.pin_tab();
+                }
+                self.set_focus(Pane::Changes);
+            }
+            Hit::EdTabClose(k) => self.close_tab(k),
             Hit::DetailDir(p) => self.toggle_detail_dir(&p),
             Hit::DetailClose => {
                 if let Some(r) = self.repo_mut() {
@@ -3488,7 +3690,16 @@ impl App {
             Hit::FindBox => {
                 self.editing = Editing::Find;
             }
-            Hit::BottomTab(b) => self.set_bottom(b),
+            Hit::Tab(v) => {
+                // Pressing a tab focuses it; dragging it moves the view (see drag_tab).
+                self.tab_drag = Some((v, x, y, false));
+                if v == Pane::Output {
+                    self.show_output();
+                } else {
+                    self.set_focus(v);
+                }
+            }
+            Hit::CloseView(v) => self.close_view(v),
             Hit::Out(b) => self.out_button(b),
             Hit::EditorText => self.editor_mouse(x, y, false, dbl),
             Hit::EditorInline => self.editor_toggle_inline(),
@@ -3498,7 +3709,6 @@ impl App {
             Hit::Update => self.update_dialog(),
             Hit::Bar(a) => self.bar_action(a),
             Hit::OutputBody => self.output_mouse(y, false, dbl),
-            Hit::HidePane(n) => self.toggle_pane(PANES[(n as usize).saturating_sub(1).min(3)]),
             _ => {}
         }
     }
@@ -3668,8 +3878,7 @@ impl App {
 
 impl App {
     pub fn show_output(&mut self) {
-        self.bottom = Bottom::Output;
-        self.set_focus(Pane::Diff);
+        self.set_focus(Pane::Output);
         self.out.follow = true;
         self.out.unseen_errors = 0;
         self.out.seen_seq = git::log_seq();
@@ -3685,7 +3894,7 @@ impl App {
         }
         let entries = git::log_snapshot();
         // Badge: failed user commands while the OUTPUT tab is hidden.
-        if self.bottom == Bottom::Output && self.maximized.is_none_or(|m| m == Pane::Diff) {
+        if self.visible(Pane::Output) && self.maximized.is_none_or(|m| m == Pane::Output) {
             self.out.seen_seq = seq;
             self.out.unseen_errors = 0;
         } else {
@@ -3747,7 +3956,7 @@ impl App {
             KeyCode::Char('x') => self.out_button(OutBtn::Clear),
             KeyCode::Char('y') => return self.copy_output(None),
             KeyCode::Esc => self.out.sel = None,
-            KeyCode::Char('c') => self.bottom = Bottom::Changes,
+            KeyCode::Char('c') => self.set_focus(Pane::Changes),
             _ => {}
         }
         let _ = n;
@@ -3764,14 +3973,6 @@ impl App {
                 self.rebuild_output();
             }
             OutBtn::Follow => self.out.follow = !self.out.follow,
-        }
-    }
-
-    fn set_bottom(&mut self, b: Bottom) {
-        if b == Bottom::Output {
-            self.show_output();
-        } else {
-            self.bottom = b;
         }
     }
 }
@@ -3903,6 +4104,63 @@ fn doc_for(t: &DiffTarget, code: char) -> Doc {
     }
 }
 
+/// A file open in the editor. One tab at a time is a "preview" (not pinned):
+/// opening another file replaces it, like VSCode. Editing the file, working in
+/// it or double-clicking its tab pins it.
+#[derive(Clone, Debug)]
+pub struct EdTab {
+    pub repo: u64,
+    pub path: String,
+    /// Which version: "Working Tree", "Index" or a commit.
+    pub src: String,
+    pub pinned: bool,
+    target: DiffTarget,
+    code: char,
+    title: String,
+    browse: bool,
+    row: usize,
+    col: usize,
+    scroll: usize,
+}
+
+/// How the editor shows a file: inline diff, folded unchanged regions, patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewPrefs {
+    pub inline: bool,
+    pub fold: bool,
+    pub patch: bool,
+}
+
+impl ViewPrefs {
+    const NAMES: [&str; 2] = ["review", "browse"];
+
+    /// [review, browse]: reviewing shows the changes, browsing just the file.
+    fn load() -> [ViewPrefs; 2] {
+        let mut p = [ViewPrefs { inline: true, fold: true, patch: false }, ViewPrefs { inline: false, fold: false, patch: false }];
+        if let Some(t) = crate::theme::config_get("editor_view") {
+            for (k, name) in Self::NAMES.iter().enumerate() {
+                if let Some(v) = t.get(name) {
+                    let b = |key: &str, d: bool| v.get(key).and_then(|x| x.as_bool()).unwrap_or(d);
+                    p[k] = ViewPrefs { inline: b("inline", p[k].inline), fold: b("fold", p[k].fold), patch: b("patch", p[k].patch) };
+                }
+            }
+        }
+        p
+    }
+
+    fn save(all: &[ViewPrefs; 2]) {
+        let mut t = toml::Table::new();
+        for (k, name) in Self::NAMES.iter().enumerate() {
+            let mut v = toml::Table::new();
+            v.insert("inline".into(), toml::Value::Boolean(all[k].inline));
+            v.insert("fold".into(), toml::Value::Boolean(all[k].fold));
+            v.insert("patch".into(), toml::Value::Boolean(all[k].patch));
+            t.insert(name.to_string(), toml::Value::Table(v));
+        }
+        crate::theme::config_set("editor_view", toml::Value::Table(t));
+    }
+}
+
 /// What can be done to a change in this view.
 pub fn hunk_actions(e: &Editor) -> &'static [HunkAct] {
     match (&e.src, &e.base_rev) {
@@ -3923,7 +4181,7 @@ impl App {
 
     /// Keystrokes go to the file view.
     pub fn editor_focused(&self) -> bool {
-        self.show_editor() && self.focus == Pane::Diff && self.bottom == Bottom::Changes
+        self.show_editor() && self.focus == Pane::Changes
     }
 
     /// Keys that keep their global meaning while the file view has the focus.
@@ -3943,7 +4201,7 @@ impl App {
             KeyCode::F(3) | KeyCode::F(9) => false,
             KeyCode::F(_) => true,
             KeyCode::Char('n' | 'b' | 'p') if ctrl => true,
-            KeyCode::Char('1'..='5' | 'h' | 'j' | 'k' | 'l' | '=' | '+' | '-' | 'f') if alt => true,
+            KeyCode::Char('1'..='8' | 'h' | 'j' | 'k' | 'l' | '=' | '+' | '-' | 'f') if alt => true,
             KeyCode::Left | KeyCode::Right if alt => true,
             _ => false,
         }
@@ -3952,9 +4210,145 @@ impl App {
     /// Show a change in the file view (and keep the patch view in step). Files
     /// that are not text stay in the patch view.
     pub fn show_file(&mut self, i: usize, target: DiffTarget, code: char, title: String, line: Option<usize>) {
+        let browse = std::mem::take(&mut self.open_browse);
+        self.save_tab_pos();
+        let (tab_target, tab_title) = (target.clone(), title.clone());
         self.open_diff(i, target.clone(), title);
         let doc = doc_for(&target, code);
-        self.open_doc(i, doc, line);
+        let opened = self.open_doc(i, doc, line);
+        // The view settings of the way the file was opened.
+        self.browsing = browse;
+        let p = self.view_prefs[browse as usize];
+        if let Some(e) = self.editor.as_mut().filter(|_| opened) {
+            if e.inline != p.inline {
+                e.inline = p.inline;
+                e.refresh_diff_now();
+            }
+            if e.fold != p.fold {
+                e.set_fold(p.fold);
+            }
+            // Reading a file starts at its top (or the line asked for), not at its first change.
+            if browse && line.is_none() {
+                e.land = None;
+            }
+            self.patch_view = p.patch;
+        }
+        if opened {
+            self.register_tab(tab_target, code, tab_title, browse);
+        }
+    }
+
+    // --- editor tabs -----------------------------------------------------------
+
+    fn tab_of_editor(&self) -> Option<usize> {
+        let e = self.editor.as_ref()?;
+        let src = e.src.label();
+        self.ed_tabs.iter().position(|t| t.repo == e.repo && t.path == e.path && t.src == src)
+    }
+
+    /// Keep the cursor and scroll of the file shown, for when its tab comes back.
+    fn save_tab_pos(&mut self) {
+        let Some(k) = self.tab_of_editor() else { return };
+        let e = self.editor.as_ref().expect("editor");
+        let t = &mut self.ed_tabs[k];
+        (t.row, t.col, t.scroll) = (e.row, e.col, e.scroll);
+        if e.modified() {
+            t.pinned = true;
+        }
+    }
+
+    fn register_tab(&mut self, target: DiffTarget, code: char, title: String, browse: bool) {
+        let Some(e) = self.editor.as_ref() else { return };
+        let t = EdTab { repo: e.repo, path: e.path.clone(), src: e.src.label(), pinned: false, target, code, title, browse, row: e.row, col: e.col, scroll: e.scroll };
+        if let Some(k) = self.tab_of_editor() {
+            let old = &mut self.ed_tabs[k];
+            (old.target, old.code, old.title, old.browse) = (t.target, t.code, t.title, t.browse);
+            self.ed_tab = k;
+            return;
+        }
+        // The preview tab is replaced (unless its file has unsaved edits).
+        let preview = self.ed_tabs.iter().position(|p| !p.pinned && !self.unsaved(p.repo, &p.path));
+        match preview {
+            Some(k) => {
+                self.ed_tabs[k] = t;
+                self.ed_tab = k;
+            }
+            None => {
+                let at = (self.ed_tab + 1).min(self.ed_tabs.len());
+                self.ed_tabs.insert(at, t);
+                self.ed_tab = at;
+            }
+        }
+    }
+
+    /// Keep the file shown open in its tab when the next file opens.
+    pub fn pin_tab(&mut self) {
+        if let Some(k) = self.tab_of_editor() {
+            self.ed_tabs[k].pinned = true;
+        }
+    }
+
+    /// Show the file of tab `k`, where it was left.
+    pub fn switch_tab(&mut self, k: usize) {
+        let Some(t) = self.ed_tabs.get(k).cloned() else { return };
+        if self.tab_of_editor() == Some(k) {
+            self.ed_tab = k;
+            return;
+        }
+        let Some(i) = self.idx(t.repo) else {
+            self.ed_tabs.remove(k);
+            self.ed_tab = self.ed_tab.min(self.ed_tabs.len().saturating_sub(1));
+            return;
+        };
+        self.open_browse = t.browse;
+        self.show_file(i, t.target.clone(), t.code, t.title.clone(), None);
+        if let Some(e) = self.editor.as_mut() {
+            e.anchor = None;
+            e.land = None;
+            e.row = t.row.min(e.lines.len().saturating_sub(1));
+            e.col = t.col.min(e.lines[e.row].chars().count());
+            e.scroll = t.scroll;
+            e.want_x = None;
+        }
+    }
+
+    /// Next (d = 1) or previous (d = -1) tab.
+    pub fn cycle_tab(&mut self, d: isize) {
+        let n = self.ed_tabs.len();
+        if n < 2 {
+            return;
+        }
+        let k = (self.ed_tab as isize + d).rem_euclid(n as isize) as usize;
+        self.switch_tab(k);
+    }
+
+    /// Close tab `k`: the one shown asks to save unsaved edits first.
+    pub fn close_tab(&mut self, k: usize) {
+        let Some(t) = self.ed_tabs.get(k) else { return };
+        if self.tab_of_editor() == Some(k) {
+            return self.close_editor();
+        }
+        if self.unsaved(t.repo, &t.path) {
+            // Show it, then ask.
+            self.switch_tab(k);
+            return self.close_editor();
+        }
+        self.ed_tabs.remove(k);
+        if self.ed_tab > k {
+            self.ed_tab -= 1;
+        }
+        self.ed_tab = self.ed_tab.min(self.ed_tabs.len().saturating_sub(1));
+    }
+
+    /// Remember the current editor view settings for this way of opening files.
+    fn remember_view(&mut self) {
+        let Some(e) = self.editor.as_ref() else { return };
+        let p = ViewPrefs { inline: e.inline, fold: e.fold, patch: self.patch_view };
+        let k = self.browsing as usize;
+        if self.view_prefs[k] != p {
+            self.view_prefs[k] = p;
+            ViewPrefs::save(&self.view_prefs);
+        }
     }
 
     /// Open a version of a file in the file view, at `line` (0-based) or at its
@@ -4021,12 +4415,11 @@ impl App {
 
     /// Move the keyboard focus to the file view.
     pub fn focus_editor(&mut self) {
-        if self.focus != Pane::Diff {
+        if self.focus != Pane::Changes {
             self.editor_back = self.focus;
         }
-        self.bottom = Bottom::Changes;
         self.editing = Editing::None;
-        self.set_focus(Pane::Diff);
+        self.set_focus(Pane::Changes);
     }
 
     /// Select a file in the Source Control list (without opening it).
@@ -4057,6 +4450,11 @@ impl App {
 
     /// Switch between the file view and the patch view, at the same place.
     fn toggle_patch_view(&mut self) {
+        self.toggle_patch_view_inner();
+        self.remember_view();
+    }
+
+    fn toggle_patch_view_inner(&mut self) {
         if self.patch_view {
             return self.edit_from_diff();
         }
@@ -4226,9 +4624,21 @@ impl App {
 
     /// Close the file view (the patch view shows the change again).
     pub fn close_editor(&mut self) {
-        self.confirm_editor_leave(Box::new(|app| {
+        let tab = self.tab_of_editor();
+        self.confirm_editor_leave(Box::new(move |app| {
             app.editor = None;
             app.editor_drag = false;
+            if let Some(k) = tab.filter(|k| *k < app.ed_tabs.len()) {
+                app.ed_tabs.remove(k);
+                if !app.ed_tabs.is_empty() {
+                    // The tab before it, like VSCode.
+                    let next = k.saturating_sub(1).min(app.ed_tabs.len() - 1);
+                    app.ed_tab = next;
+                    app.switch_tab(next);
+                    return;
+                }
+                app.ed_tab = 0;
+            }
             app.set_focus(app.editor_back);
         }));
     }
@@ -4356,6 +4766,7 @@ impl App {
             e.refresh_diff_now();
             e.ensure_visible();
         }
+        self.remember_view();
     }
 
     fn editor_toggle_fold(&mut self) {
@@ -4364,6 +4775,7 @@ impl App {
             e.set_fold(on);
             e.ensure_visible();
         }
+        self.remember_view();
     }
 
     fn editor_copy(&mut self, cut: bool) {
@@ -4444,6 +4856,7 @@ impl App {
         items.push(MenuItem { checked: Some(inline), ..hint(item("Inline Diff", |app| app.editor_toggle_inline()), "Alt+D") });
         items.push(MenuItem { checked: Some(fold), ..hint(item("Collapse Unchanged Regions", |app| app.editor_toggle_fold()), "Alt+C") });
         items.push(hint(item("Show as Patch", |app| app.toggle_patch_view()), "Alt+X"));
+        items.push(hint(item("Mark Reviewed, Next File", |app| app.editor_mark_reviewed()), "Alt+V"));
         items.push(MenuItem::sep());
         items.push(hint(item("Find…", |app| app.editor_open_find()), "Ctrl+F"));
         items.push(hint(item("Go to Line…", |app| app.goto_line_dialog()), "Ctrl+G"));
@@ -4507,6 +4920,14 @@ impl App {
     }
 
     fn editor_key(&mut self, k: KeyEvent) {
+        self.editor_key_inner(k);
+        // Editing a file keeps its tab open.
+        if self.editor.as_ref().is_some_and(|e| e.modified()) {
+            self.pin_tab();
+        }
+    }
+
+    fn editor_key_inner(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
@@ -4587,7 +5008,7 @@ impl App {
             KeyCode::Char('v') if ctrl => {
                 let t = self.clipboard.clone();
                 if t.is_empty() {
-                    self.toast("Paste with your terminal (Ctrl+Shift+V): anygit cannot read the system clipboard", false);
+                    self.toast("Paste with your terminal (Ctrl+Shift+V): revisor cannot read the system clipboard", false);
                 } else if let Some(e) = self.editor.as_mut() {
                     e.insert_text(&t);
                 }
@@ -4622,6 +5043,7 @@ impl App {
             KeyCode::Char('d') if alt => return self.editor_toggle_inline(),
             KeyCode::Char('c') if alt => return self.editor_toggle_fold(),
             KeyCode::Char('x') if alt => return self.toggle_patch_view(),
+            KeyCode::Char('v') if alt => return self.editor_mark_reviewed(),
             KeyCode::Up if alt => e.move_lines(false),
             KeyCode::Down if alt => e.move_lines(true),
             KeyCode::Char(c) if !ctrl && !alt => e.type_char(c),
@@ -4688,162 +5110,215 @@ impl App {
 }
 
 // ---------------------------------------------------------------------------
-// Layout: which panes show, and where CHANGES goes
+// Layout: groups of tabbed views (dock.rs), drag and drop, pane mode
 // ---------------------------------------------------------------------------
 
-/// Every pane, in the order of their numbers (Output lives in the CHANGES pane).
-pub const PANES: [Pane; 4] = [Pane::Repos, Pane::Scm, Pane::Graph, Pane::Diff];
-const PANE_NAMES: [&str; 4] = ["Repositories", "Source Control", "Git Graph", "Changes / Output"];
-const PANE_KEYS: [&str; 4] = ["repos", "scm", "graph", "changes"];
-
-pub fn pane_index(p: Pane) -> usize {
-    match p {
-        Pane::Repos => 0,
-        Pane::Scm => 1,
-        Pane::Graph => 2,
-        Pane::Diff => 3,
+impl Areas {
+    pub fn of(&self, v: Pane) -> Rect {
+        self.views[v.number() as usize - 1]
     }
 }
 
 impl App {
+    /// The view is on screen (the active tab of its group).
     pub fn visible(&self, p: Pane) -> bool {
-        !self.hidden[pane_index(p)]
+        self.dock.shown(p)
     }
 
-    /// `[layout]` in config.toml: hidden panes, where CHANGES goes, pane sizes.
+    /// `[layout]` in config.toml: the dock tree.
     fn load_layout(&mut self) {
         let Some(toml::Value::Table(t)) = crate::theme::config_get("layout") else { return };
-        if let Some(h) = t.get("hidden").and_then(|v| v.as_array()) {
-            for (k, key) in PANE_KEYS.iter().enumerate() {
-                self.hidden[k] = h.iter().any(|v| v.as_str() == Some(key));
-            }
-            if self.hidden.iter().all(|h| *h) {
-                self.hidden = [false; 4];
-            }
+        if let Some(d) = t.get("dock").and_then(crate::dock::Dock::from_toml) {
+            self.dock = d;
         }
-        self.beside = t.get("changes").and_then(|v| v.as_str()) == Some("beside");
-        let f = |k: &str| t.get(k).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))).map(|v| v as f32);
-        if let Some(v) = f("side") {
-            self.side = v.clamp(0.1, 0.8);
-        }
-        if let Some(v) = f("repos_height") {
-            self.repos_h = v.clamp(0.08, 0.85);
-        }
-        if let Some(v) = f("changes_height") {
-            self.diff_h = v.clamp(0.08, 0.9);
-        }
-        if let Some(v) = f("changes_width") {
-            self.diff_w = v.clamp(0.1, 0.9);
-        }
-        // Start where something is visible.
         if !self.visible(self.focus) {
-            if let Some(p) = PANES.iter().find(|p| self.visible(**p)) {
-                self.focus = *p;
+            // Start on a list, not in a view that takes typing (Search, Terminal).
+            let order = [Pane::Scm, Pane::Graph, Pane::Repos, Pane::Explorer, Pane::Changes, Pane::Output, Pane::Search, Pane::Terminal];
+            if let Some(p) = order.into_iter().find(|p| self.visible(*p)) {
+                self.focus = p;
             }
         }
     }
 
     fn save_layout(&self) {
         let mut t = toml::Table::new();
-        let hidden: Vec<toml::Value> = PANE_KEYS.iter().enumerate().filter(|(k, _)| self.hidden[*k]).map(|(_, s)| toml::Value::String(s.to_string())).collect();
-        t.insert("hidden".into(), toml::Value::Array(hidden));
-        t.insert("changes".into(), toml::Value::String(if self.beside { "beside" } else { "below" }.into()));
-        let r = |v: f32| toml::Value::Float((v as f64 * 1000.0).round() / 1000.0);
-        t.insert("side".into(), r(self.side));
-        t.insert("repos_height".into(), r(self.repos_h));
-        t.insert("changes_height".into(), r(self.diff_h));
-        t.insert("changes_width".into(), r(self.diff_w));
+        t.insert("dock".into(), self.dock.to_toml());
         crate::theme::config_set("layout", toml::Value::Table(t));
     }
 
-    /// Show or hide a pane. The last visible pane cannot be hidden.
+    fn focused_group(&self) -> Option<u32> {
+        self.dock.group_of(self.focus).map(|g| g.id)
+    }
+
+    /// Put a view on screen: bring it back if closed, else make it the active tab.
+    pub fn reveal(&mut self, p: Pane) {
+        if self.visible(p) {
+            return;
+        }
+        let near = self.focused_group();
+        let had = self.dock.has(p);
+        self.dock.open(p, near);
+        if !had {
+            self.save_layout();
+        }
+    }
+
+    /// Show a view without taking the place of the focused one (when both are
+    /// tabs of the same group, the focused one stays).
+    fn show_beside(&mut self, p: Pane) {
+        let same = self.dock.group_of(p).is_some_and(|g| g.tabs.contains(&self.focus)) && self.focus != p;
+        if !same {
+            self.reveal(p);
+        }
+    }
+
+    /// Close a view (the × of its group). The last view stays.
+    pub fn close_view(&mut self, p: Pane) {
+        if !self.dock.close(p) {
+            return self.toast("At least one view stays open", false);
+        }
+        if self.maximized == Some(p) {
+            self.maximized = None;
+        }
+        if self.focus == p || !self.visible(self.focus) {
+            if let Some(v) = self.dock.shown_views().first().copied() {
+                self.focus = v;
+            }
+        }
+        self.save_layout();
+    }
+
+    /// Show or hide a view.
     pub fn toggle_pane(&mut self, p: Pane) {
-        let k = pane_index(p);
-        if self.hidden[k] {
-            self.hidden[k] = false;
+        if self.dock.has(p) {
+            self.close_view(p);
         } else {
-            if self.hidden.iter().filter(|h| !**h).count() == 1 {
-                return self.toast("At least one pane stays visible", false);
-            }
-            self.hidden[k] = true;
-            if self.maximized == Some(p) {
-                self.maximized = None;
-            }
-            if self.focus == p {
-                // The other pane of the same column, else any visible one.
-                let sibling = match p {
-                    Pane::Repos => Pane::Scm,
-                    Pane::Scm => Pane::Repos,
-                    Pane::Graph => Pane::Diff,
-                    Pane::Diff => Pane::Graph,
-                };
-                let next = if self.visible(sibling) { sibling } else { *PANES.iter().find(|q| self.visible(**q)).unwrap_or(&sibling) };
-                self.set_focus(next);
-            }
+            self.reveal(p);
+            self.set_focus(p);
         }
-        self.save_layout();
     }
 
-    /// Ctrl+B, like VSCode: show or hide the left column (Repositories and Source Control).
+    /// Ctrl+B, like VSCode: hide or show the left column.
     fn toggle_sidebar(&mut self) {
-        let left_shown = self.visible(Pane::Repos) || self.visible(Pane::Scm);
-        if left_shown {
-            if !self.visible(Pane::Graph) && !self.visible(Pane::Diff) {
-                return self.toast("At least one pane stays visible", false);
-            }
-            self.hidden[0] = true;
-            self.hidden[1] = true;
-            if matches!(self.focus, Pane::Repos | Pane::Scm) {
-                let p = if self.visible(self.last_right) { self.last_right } else if self.visible(Pane::Diff) { Pane::Diff } else { Pane::Graph };
-                self.set_focus(p);
-            }
-        } else {
-            self.hidden[0] = false;
-            self.hidden[1] = false;
+        if !self.dock.toggle_side() {
+            return self.toast("Nothing to hide: the layout has a single column", false);
         }
-        self.save_layout();
-    }
-
-    fn toggle_beside(&mut self) {
-        self.beside = !self.beside;
+        if !self.visible(self.focus) {
+            if let Some(v) = self.dock.shown_views().into_iter().find(|v| matches!(v, Pane::Changes | Pane::Graph)).or_else(|| self.dock.shown_views().first().copied()) {
+                self.focus = v;
+            }
+        }
         self.save_layout();
     }
 
     fn reset_layout(&mut self) {
-        self.hidden = [false; 4];
-        self.beside = false;
-        self.side = 0.28;
-        self.repos_h = 0.30;
-        self.diff_h = 0.38;
-        self.diff_w = 0.5;
+        self.dock = crate::dock::Dock::standard();
         self.maximized = None;
+        if !self.visible(self.focus) {
+            self.focus = Pane::Scm;
+        }
         self.save_layout();
+    }
+
+    /// A tab is dragged to (x, y): find where it would land.
+    fn drag_tab(&mut self, x: u16, y: u16) {
+        use crate::dock::{Drop, Side};
+        let Some((v, x0, y0, moved)) = self.tab_drag else { return };
+        if !moved && x.abs_diff(x0) + y.abs_diff(y0) < 2 {
+            return;
+        }
+        self.tab_drag = Some((v, x0, y0, true));
+        self.maximized = None;
+        let m = self.areas.main;
+        // Screen edges: a new full-height column or full-width row.
+        let edge = if x <= m.x {
+            Some((Side::Left, Rect { width: m.width / 4, ..m }))
+        } else if x + 1 >= m.right() {
+            Some((Side::Right, Rect { x: m.right() - m.width / 4, width: m.width / 4, ..m }))
+        } else if y + 1 >= m.bottom() {
+            Some((Side::Bottom, Rect { y: m.bottom() - m.height * 3 / 10, height: m.height * 3 / 10, ..m }))
+        } else {
+            None
+        };
+        self.drop_target = match edge {
+            Some((side, r)) => Some((Drop::Edge(side), r)),
+            None => self.placed.group_at(x, y).map(|(g, r)| {
+                // The title row and the middle: a tab; near an edge: beside.
+                let fx = (x - r.x) as f32 / r.width.max(1) as f32;
+                let fy = (y - r.y) as f32 / r.height.max(1) as f32;
+                let near = [(fx, Side::Left), (1.0 - fx, Side::Right), (fy, Side::Top), (1.0 - fy, Side::Bottom)].into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((1.0, Side::Left));
+                if y == r.y || near.0 > 0.25 {
+                    (Drop::Tab(g), r)
+                } else {
+                    let half = match near.1 {
+                        Side::Left => Rect { width: r.width / 2, ..r },
+                        Side::Right => Rect { x: r.x + r.width / 2, width: r.width - r.width / 2, ..r },
+                        Side::Top => Rect { height: r.height / 2, ..r },
+                        Side::Bottom => Rect { y: r.y + r.height / 2, height: r.height - r.height / 2, ..r },
+                    };
+                    (Drop::Side(g, near.1), half)
+                }
+            }),
+        };
+    }
+
+    /// The mouse button is up: drop the dragged tab, if it moved.
+    fn drop_tab(&mut self) {
+        let Some((v, _, _, moved)) = self.tab_drag.take() else { return };
+        let target = self.drop_target.take();
+        if let (true, Some((to, _))) = (moved, target) {
+            self.dock.move_to(v, to);
+            self.set_focus(v);
+            self.save_layout();
+        }
     }
 
     /// Pane mode (Ctrl+p): every key acts on the layout, like zellij.
     fn pane_key(&mut self, k: KeyEvent) {
         match k.code {
-            KeyCode::Char(c @ '1'..='5') => {
-                let n = (c as u8 - b'1').min(3) as usize;
-                self.toggle_pane(PANES[n]);
+            KeyCode::Char(c @ '1'..='8') => {
+                if let Some(v) = Pane::from_number(c as u8 - b'0') {
+                    self.toggle_pane(v);
+                }
             }
-            KeyCode::Char('b') => self.toggle_beside(),
             KeyCode::Char('s') => self.toggle_sidebar(),
+            KeyCode::Char('x') => self.close_view(self.focus),
             KeyCode::Char('z') | KeyCode::Char('f') => self.toggle_max(),
             KeyCode::Char('r') => self.reset_layout(),
             KeyCode::Char('h') | KeyCode::Left => self.focus_dir('h'),
             KeyCode::Char('l') | KeyCode::Right => self.focus_dir('l'),
             KeyCode::Char('j') | KeyCode::Down => self.focus_dir('j'),
             KeyCode::Char('k') | KeyCode::Up => self.focus_dir('k'),
+            KeyCode::Char('H') => self.move_focused(crate::dock::Side::Left),
+            KeyCode::Char('L') => self.move_focused(crate::dock::Side::Right),
+            KeyCode::Char('K') => self.move_focused(crate::dock::Side::Top),
+            KeyCode::Char('J') => self.move_focused(crate::dock::Side::Bottom),
             KeyCode::Tab => self.cycle_focus(1),
             KeyCode::Char('n') if k.modifiers.contains(KeyModifiers::CONTROL) => self.mode = Mode::Resize,
             _ => self.mode = Mode::Normal,
         }
     }
 
-    fn open_help(&mut self) {
-        self.help = true;
-        self.help_scroll = 0;
+    /// Pane mode H J K L: move the focused view next to the group on that side
+    /// (or along the screen edge when there is none), like dragging its tab.
+    fn move_focused(&mut self, side: crate::dock::Side) {
+        use crate::dock::{Drop, Side};
+        let v = self.focus;
+        let Some((_, cur)) = self.placed.groups.iter().copied().find(|(g, _)| self.dock.group(*g).is_some_and(|g| g.tabs.contains(&v))) else { return };
+        let (x, y) = match side {
+            Side::Left => (cur.x.saturating_sub(2), cur.y + cur.height / 2),
+            Side::Right => (cur.right() + 1, cur.y + cur.height / 2),
+            Side::Top => (cur.x + cur.width / 2, cur.y.saturating_sub(2)),
+            Side::Bottom => (cur.x + cur.width / 2, cur.bottom() + 1),
+        };
+        let to = match self.placed.group_at(x, y) {
+            // The neighbour: stack as its tab.
+            Some((g, _)) if !self.dock.group(g).is_some_and(|g| g.tabs.contains(&v)) => Drop::Tab(g),
+            _ => Drop::Edge(side),
+        };
+        self.dock.move_to(v, to);
+        self.set_focus(v);
+        self.save_layout();
     }
 
     /// A click on a key hint in the bottom bar.
@@ -4868,38 +5343,398 @@ impl App {
             BarAct::Save => {
                 self.editor_save();
             }
-            BarAct::Beside => self.toggle_beside(),
             BarAct::SideBar => self.toggle_sidebar(),
             BarAct::Zoom => self.toggle_max(),
             BarAct::ResetLayout => self.reset_layout(),
+            BarAct::Close => self.close_view(self.focus),
         }
     }
 
-    /// The View menu: panes on/off and where CHANGES goes.
+    fn open_help(&mut self) {
+        self.help = true;
+        self.help_scroll = 0;
+    }
+
+    /// The View menu: every view on/off, side bar, zoom, reset.
     pub fn view_menu(&mut self, x: u16, y: u16) {
         let mut items = vec![];
-        for (k, p) in PANES.iter().enumerate() {
-            let p = *p;
-            let key = format!("{}", k + 1);
-            items.push(MenuItem { checked: Some(!self.hidden[k]), hint: key, ..item(PANE_NAMES[k], move |app| app.toggle_pane(p)) });
+        for v in crate::dock::VIEWS {
+            let has = self.dock.has(v);
+            let title = v.title();
+            let label = format!("{}{}", &title[..1], title[1..].to_lowercase());
+            items.push(MenuItem { checked: Some(has), hint: v.number().to_string(), ..item(label, move |app| app.toggle_pane(v)) });
         }
         items.push(MenuItem::sep());
-        items.push(MenuItem { checked: Some(!self.beside), ..item("Changes Below the Graph", |app| {
-            if app.beside {
-                app.toggle_beside();
-            }
-        }) });
-        items.push(MenuItem { checked: Some(self.beside), ..item("Changes Beside the Graph", |app| {
-            if !app.beside {
-                app.toggle_beside();
-            }
-        }) });
-        items.push(MenuItem::sep());
-        let left = self.visible(Pane::Repos) || self.visible(Pane::Scm);
-        items.push(MenuItem { hint: "Ctrl+B".into(), ..item(if left { "Hide Side Bar" } else { "Show Side Bar" }, |app| app.toggle_sidebar()) });
-        items.push(MenuItem { hint: "z".into(), ..item("Zoom the Focused Pane", |app| app.toggle_max()) });
+        items.push(MenuItem { hint: "Ctrl+B".into(), ..item("Toggle Side Bar", |app| app.toggle_sidebar()) });
+        items.push(MenuItem { hint: "z".into(), ..item("Zoom the Focused View", |app| app.toggle_max()) });
         items.push(item("Reset Layout", |app| app.reset_layout()));
-        self.menu = Some(Menu::new(x, y, items).titled("View"));
+        self.menu = Some(Menu::new(x, y, items).titled("View · drag a tab to move it"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Explorer, Search, Terminal (filled in below)
+// ---------------------------------------------------------------------------
+
+impl App {
+    /// Files of the active repository: (re)load them when the repository or
+    /// its changes moved on. Called while the view is drawn.
+    pub fn ensure_explorer(&mut self) {
+        let Some(r) = self.repos.get(self.active) else { return };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        r.id.hash(&mut h);
+        if let Some(st) = &r.status {
+            for f in st.unstaged.iter().chain(&st.staged).chain(&st.conflicts) {
+                (&f.path, f.code).hash(&mut h);
+            }
+        }
+        let stamp = h.finish();
+        if self.explorer.repo != Some(r.id) {
+            self.explorer = crate::explore::Explorer { repo: Some(r.id), ..Default::default() };
+        }
+        if self.explorer.stamp == stamp || self.explorer.loading {
+            return;
+        }
+        self.explorer.loading = true;
+        let (id, path, tx) = (r.id, r.path.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let result = crate::explore::list_files(&path);
+            let _ = tx.send(Msg::Files { repo: id, stamp, result });
+        });
+    }
+
+    /// Status letter of a path in the active repository (' ' when unchanged).
+    pub fn path_code(&self, path: &str) -> (char, Option<bool>) {
+        let Some(st) = self.repo().and_then(|r| r.status.as_ref()) else { return (' ', None) };
+        if st.conflicts.iter().any(|f| f.path == path) {
+            return ('!', Some(false));
+        }
+        if let Some(f) = st.unstaged.iter().find(|f| f.path == path) {
+            return (f.code, Some(false));
+        }
+        if let Some(f) = st.staged.iter().find(|f| f.path == path) {
+            return (f.code, Some(true));
+        }
+        (' ', None)
+    }
+
+    /// Open `path` of repository `i` in the file view, at `line` (0-based).
+    pub fn open_path(&mut self, i: usize, path: &str, line: Option<usize>, focus: bool) {
+        let prev = self.active;
+        if i != self.active {
+            self.set_active(i);
+        }
+        let (code, staged) = self.path_code(path);
+        // The file on disk (editable): against the index when it has unstaged
+        // changes, else against HEAD.
+        let target = match staged {
+            Some(false) => DiffTarget::Working { path: path.to_string(), staged: false, untracked: code == 'U' },
+            _ => DiffTarget::Uncommitted { path: path.to_string(), untracked: code == 'U' },
+        };
+        let title = path.to_string();
+        let keep = self.focus;
+        self.show_beside(Pane::Changes);
+        self.open_browse = true;
+        self.show_file(self.active, target, code, title, line);
+        self.focus = if focus { Pane::Changes } else { keep };
+        if focus {
+            self.pin_tab();
+        }
+        let _ = prev;
+    }
+
+    fn explorer_open(&mut self, focus: bool) {
+        let sel = self.explorer.sel;
+        match self.explorer.row_path(sel) {
+            Some((_, true)) => {
+                self.explorer.toggle(sel);
+            }
+            Some((p, false)) => {
+                let p = p.to_string();
+                self.open_path(self.active, &p, None, focus);
+            }
+            None => {}
+        }
+    }
+
+    fn explorer_key(&mut self, k: KeyEvent) {
+        let n = self.explorer.rows.len();
+        let page = self.areas.of(Pane::Explorer).height.saturating_sub(3).max(1) as usize;
+        let e = &mut self.explorer;
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') => e.sel = (e.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => e.sel = e.sel.saturating_sub(1),
+            KeyCode::PageDown => e.sel = (e.sel + page).min(n.saturating_sub(1)),
+            KeyCode::PageUp => e.sel = e.sel.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => e.sel = 0,
+            KeyCode::End | KeyCode::Char('G') => e.sel = n.saturating_sub(1),
+            KeyCode::Enter => self.explorer_open(true),
+            KeyCode::Char(' ') | KeyCode::Char('o') => self.explorer_open(false),
+            KeyCode::Right | KeyCode::Char('l') => match e.row_path(e.sel) {
+                Some((p, true)) if !e.open.contains(p) => {
+                    let s = e.sel;
+                    e.toggle(s);
+                }
+                Some((_, true)) => e.sel = (e.sel + 1).min(n.saturating_sub(1)),
+                _ => self.explorer_open(false),
+            },
+            KeyCode::Left | KeyCode::Char('h') => match e.row_path(e.sel) {
+                Some((p, true)) if e.open.contains(p) => {
+                    let s = e.sel;
+                    e.toggle(s);
+                }
+                _ => {
+                    if let Some(pi) = e.parent(e.sel) {
+                        e.sel = pi;
+                    }
+                }
+            },
+            KeyCode::Char('-') => {
+                e.open.clear();
+                e.rebuild();
+            }
+            KeyCode::Char('.') => {
+                // Reveal the file shown in the file view.
+                if let Some(p) = self.editor.as_ref().map(|ed| ed.path.clone()) {
+                    self.explorer.reveal(&p);
+                }
+            }
+            KeyCode::Char('/') => {
+                self.set_focus(Pane::Search);
+                self.search.field = Some(crate::explore::SField::Query);
+            }
+            _ => {}
+        }
+    }
+
+    // --- search --------------------------------------------------------------
+
+    /// Run the search again (each change of the query or an option).
+    pub fn run_search(&mut self) {
+        self.search.generation += 1;
+        let q = self.search.query();
+        if q.text.is_empty() {
+            self.search.running = false;
+            self.search.error = None;
+            self.search.set_results(vec![], false);
+            return;
+        }
+        self.search.running = true;
+        let generation = self.search.generation;
+        let repos: Vec<(u64, std::path::PathBuf, String)> = self
+            .repos
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.search.all || *i == self.active)
+            .map(|(_, r)| (r.id, r.path.clone(), r.name.clone()))
+            .collect();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut all = vec![];
+            let mut cut = false;
+            let mut left = crate::explore::MAX_MATCHES;
+            let mut err = None;
+            for (id, path, name) in repos {
+                match crate::explore::grep(&path, id, &name, &q, left) {
+                    Ok((f, c)) => {
+                        left -= f.iter().map(|f| f.matches.len()).sum::<usize>();
+                        all.extend(f);
+                        cut |= c;
+                        if left == 0 {
+                            cut = true;
+                            break;
+                        }
+                    }
+                    Err(e) => err = err.or(Some(format!("{name}: {e}"))),
+                }
+            }
+            let result = match err {
+                Some(e) if all.is_empty() => Err(e),
+                _ => Ok((all, cut)),
+            };
+            let _ = tx.send(Msg::Grep { generation, result });
+        });
+    }
+
+    fn search_option(&mut self, o: u8) {
+        let s = &mut self.search;
+        match o {
+            0 => s.case = !s.case,
+            1 => s.word = !s.word,
+            2 => s.regex = !s.regex,
+            3 => s.all = !s.all,
+            4 => return s.toggle_tree(),
+            _ => return s.collapse_all(),
+        }
+        self.run_search();
+    }
+
+    fn search_open(&mut self, focus: bool) {
+        use crate::explore::SRow;
+        let Some(row) = self.search.rows.get(self.search.sel).cloned() else { return };
+        match row {
+            SRow::Repo(_) => {}
+            SRow::Dir(repo, path, ..) => self.search.toggle_dir(repo, &path),
+            SRow::File(fi, _) => self.search.toggle_file(fi),
+            SRow::Match(fi, mi, _) => {
+                let f = &self.search.results[fi];
+                let m = &f.matches[mi];
+                let (repo, path, line) = (f.repo, f.path.clone(), m.line);
+                // The match, in chars (the editor counts chars).
+                let span = m.ranges.first().map(|&(a, b)| (m.text[..a].chars().count(), m.text[..b].chars().count()));
+                if let Some(i) = self.repos.iter().position(|r| r.id == repo) {
+                    self.open_path(i, &path, Some(line.saturating_sub(1)), focus);
+                    // Select it, so it stands out.
+                    if let (Some(e), Some((a, b))) = (self.editor.as_mut(), span) {
+                        let row = line.saturating_sub(1);
+                        if e.path == path && row < e.lines.len() {
+                            let n = e.lines[row].chars().count();
+                            e.row = row;
+                            e.anchor = Some((row, a.min(n)));
+                            e.col = b.min(n);
+                            e.want_x = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn search_key(&mut self, k: KeyEvent) {
+        use crate::explore::SField;
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        // Alt+C/W/R/A toggle the options, like VSCode.
+        if alt {
+            match k.code {
+                KeyCode::Char('c') => return self.search_option(0),
+                KeyCode::Char('w') => return self.search_option(1),
+                KeyCode::Char('r') => return self.search_option(2),
+                KeyCode::Char('a') => return self.search_option(3),
+                _ => {}
+            }
+        }
+        if let Some(f) = self.search.field {
+            match k.code {
+                KeyCode::Esc => self.search.field = None,
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.search.field = Some(if f == SField::Query { SField::Include } else { SField::Query });
+                }
+                KeyCode::Down | KeyCode::Enter => {
+                    if !self.search.rows.is_empty() {
+                        self.search.field = None;
+                        if k.code == KeyCode::Enter {
+                            self.search.sel = self.search.rows.iter().position(|r| matches!(r, crate::explore::SRow::Match(..))).unwrap_or(0);
+                            self.search_open(false);
+                        }
+                    } else if f == SField::Query && k.code == KeyCode::Down {
+                        self.search.field = Some(SField::Include);
+                    }
+                }
+                KeyCode::Up if f == SField::Include => self.search.field = Some(SField::Query),
+                _ => {
+                    let e = match f {
+                        SField::Query => &mut self.search.query,
+                        SField::Include => &mut self.search.include,
+                    };
+                    let before = e.text();
+                    e.handle_key(&k);
+                    if e.text() != before {
+                        self.run_search();
+                    }
+                }
+            }
+            return;
+        }
+        let n = self.search.rows.len();
+        let page = self.areas.of(Pane::Search).height.saturating_sub(5).max(1) as usize;
+        let s = &mut self.search;
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') => s.sel = (s.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') if s.sel == 0 => s.field = Some(SField::Query),
+            KeyCode::Up | KeyCode::Char('k') => s.sel -= 1,
+            KeyCode::PageDown => s.sel = (s.sel + page).min(n.saturating_sub(1)),
+            KeyCode::PageUp => s.sel = s.sel.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => s.sel = 0,
+            KeyCode::End | KeyCode::Char('G') => s.sel = n.saturating_sub(1),
+            KeyCode::Char('/') | KeyCode::Char('i') | KeyCode::Esc => s.field = Some(SField::Query),
+            KeyCode::Char('v') => s.toggle_tree(),
+            KeyCode::Char('-') => s.collapse_all(),
+            KeyCode::Enter => self.search_open(true),
+            KeyCode::Char(' ') | KeyCode::Char('o') | KeyCode::Right | KeyCode::Char('l') | KeyCode::Left | KeyCode::Char('h') => self.search_open(false),
+            KeyCode::Char('n') => {
+                // Next match, opened.
+                if let Some(i) = (s.sel + 1..n).find(|i| matches!(s.rows[*i], crate::explore::SRow::Match(..))) {
+                    s.sel = i;
+                    self.search_open(false);
+                }
+            }
+            KeyCode::Char('N') => {
+                if let Some(i) = (0..s.sel).rev().find(|i| matches!(s.rows[*i], crate::explore::SRow::Match(..))) {
+                    s.sel = i;
+                    self.search_open(false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn terminal_key(&mut self, k: KeyEvent) {
+        match self.term.as_mut() {
+            // Enter on an exited shell starts a new one (on the next draw).
+            Some(t) if t.exited => {
+                if k.code == KeyCode::Enter {
+                    self.term = None;
+                }
+            }
+            Some(t) => {
+                // Shift+PageUp/PageDown scroll the history, like most terminals.
+                match (k.code, k.modifiers.contains(KeyModifiers::SHIFT)) {
+                    (KeyCode::PageUp, true) => t.scroll(10),
+                    (KeyCode::PageDown, true) => t.scroll(-10),
+                    _ => {
+                        t.key(k);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Start the shell if the view shows and has none yet (called while drawing).
+    pub fn ensure_terminal(&mut self, rows: u16, cols: u16) {
+        if self.term.is_none() {
+            let dir = self.repo().map(|r| r.path.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let tx = self.tx.clone();
+            match crate::term::Terminal::spawn(&dir, rows, cols, move |c| {
+                let _ = tx.send(Msg::Term(c));
+            }) {
+                Ok(t) => self.term = Some(t),
+                Err(e) => self.toast(e, true),
+            }
+        }
+        if let Some(t) = self.term.as_mut() {
+            t.resize(rows, cols);
+        }
+    }
+
+    fn scroll_view(&mut self, p: Pane, d: i32) {
+        let add = |v: usize, max: usize| ((v as i64 + d as i64).max(0) as usize).min(max);
+        match p {
+            Pane::Terminal => {
+                if let Some(t) = self.term.as_mut() {
+                    t.scroll(-d as isize);
+                }
+            }
+            Pane::Explorer => {
+                let h = self.areas.of(p).height.saturating_sub(2) as usize;
+                self.explorer.scroll = add(self.explorer.scroll, self.explorer.rows.len().saturating_sub(h));
+            }
+            _ => {
+                let h = self.areas.of(p).height.saturating_sub(5) as usize;
+                self.search.scroll = add(self.search.scroll, self.search.rows.len().saturating_sub(h));
+            }
+        }
     }
 }
 
@@ -4925,16 +5760,16 @@ impl App {
             return self.toast("The update is already downloading…", false);
         }
         let Some(r) = self.update.clone() else { return };
-        let exe = crate::update::exe_path().map(|p| p.display().to_string()).unwrap_or_else(|_| "anygit".into());
+        let exe = crate::update::exe_path().map(|p| p.display().to_string()).unwrap_or_else(|_| "revisor".into());
         let msg = format!(
-            "anygit {} is available (you have {}).\nRelease notes: {}\n\nanygit will download it from GitHub, verify its SHA-256 checksum and replace {exe}.",
+            "revisor {} is available (you have {}).\nRelease notes: {}\n\nrevisor will download it from GitHub, verify its SHA-256 checksum and replace {exe}.",
             r.version,
             crate::update::current_version(),
             r.url
         );
-        self.dialog = Some(Dialog::new("Update anygit", msg).ok("Update", move |app, _| {
+        self.dialog = Some(Dialog::new("Update revisor", msg).ok("Update", move |app, _| {
             app.update_running = true;
-            app.toast(format!("Downloading anygit {}…", r.version), false);
+            app.toast(format!("Downloading revisor {}…", r.version), false);
             let tx = app.tx.clone();
             std::thread::spawn(move || {
                 let _ = tx.send(Msg::UpdateDone(crate::update::install(&r)));

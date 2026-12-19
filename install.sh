@@ -1,12 +1,12 @@
 #!/bin/sh
-# anygit installer.
+# revisor installer.
 #
-#   curl -fsSL https://raw.githubusercontent.com/r-dimajo/anygit/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/r-dimajo/anygit/main/install.sh | sh -s -- --dir /usr/local/bin
+#   curl -fsSL https://raw.githubusercontent.com/r-dimajo/revisor/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/r-dimajo/revisor/main/install.sh | sh -s -- --dir /usr/local/bin
 #
 # Options (or environment variables):
-#   --version vX.Y.Z   ANYGIT_VERSION       release tag to install (default: latest)
-#   --dir DIR          ANYGIT_INSTALL_DIR   install directory (default: ~/.local/bin)
+#   --version vX.Y.Z   REVISOR_VERSION       release tag to install (default: latest)
+#   --dir DIR          REVISOR_INSTALL_DIR   install directory (default: ~/.local/bin)
 #   --help
 #
 # The whole script lives in main(), called on the last line, so a truncated
@@ -14,7 +14,7 @@
 
 set -u
 
-REPO="r-dimajo/anygit"
+REPO="r-dimajo/revisor"
 
 if [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != "dumb" ]; then
     C_B="$(printf '\033[1m')"; C_R="$(printf '\033[31m')"; C_G="$(printf '\033[32m')"
@@ -31,12 +31,12 @@ has()  { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
     cat <<EOF
-Install anygit, a terminal Git client for multi-repo workspaces.
+Install revisor, a terminal Git client for multi-repo workspaces.
 
 Usage: install.sh [--version vX.Y.Z] [--dir DIR]
 
-  --version TAG   release to install (default: latest; env ANYGIT_VERSION)
-  --dir DIR       where to put the binary (default: ~/.local/bin; env ANYGIT_INSTALL_DIR)
+  --version TAG   release to install (default: latest; env REVISOR_VERSION)
+  --dir DIR       where to put the binary (default: ~/.local/bin; env REVISOR_INSTALL_DIR)
   -h, --help      show this help
 
 Piped usage:  curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- --dir DIR
@@ -96,8 +96,8 @@ cargo_fallback() {
         # cargo installs into its own bin dir (~/.cargo/bin), which rustup puts on PATH.
         set -- install --locked --git "https://github.com/$REPO"
         if [ -n "$VERSION" ]; then set -- "$@" --tag "$VERSION"; fi
-        cargo "$@" anygit || die "cargo install failed"
-        finish "${CARGO_HOME:-$HOME/.cargo}/bin/anygit"
+        cargo "$@" revisor || die "cargo install failed"
+        finish "${CARGO_HOME:-$HOME/.cargo}/bin/revisor"
         exit 0
     fi
     die "$1, and cargo is not available to build from source.
@@ -119,15 +119,15 @@ path_hint() {
 finish() {
     bin="$1"
     v="$("$bin" --version 2>/dev/null | head -n 1)"
-    ok "installed ${C_B}${v:-anygit}${C_0} to $bin"
+    ok "installed ${C_B}${v:-revisor}${C_0} to $bin"
     path_hint "$(dirname "$bin")"
-    has git || warn "git was not found on PATH; anygit needs git to work"
-    info "run ${C_B}anygit${C_0} inside a folder containing git repositories"
+    has git || warn "git was not found on PATH; revisor needs git to work"
+    info "run ${C_B}revisor${C_0} inside a folder containing git repositories"
 }
 
 main() {
-    VERSION="${ANYGIT_VERSION:-}"
-    INSTALL_DIR="${ANYGIT_INSTALL_DIR:-$HOME/.local/bin}"
+    VERSION="${REVISOR_VERSION:-}"
+    INSTALL_DIR="${REVISOR_INSTALL_DIR:-$HOME/.local/bin}"
     while [ $# -gt 0 ]; do
         case "$1" in
             --version) [ $# -ge 2 ] || die "--version needs a value"; VERSION="$2"; shift 2 ;;
@@ -151,9 +151,9 @@ main() {
     fi
     info "version: $VERSION"
 
-    base="${ANYGIT_DOWNLOAD_BASE:-https://github.com/$REPO/releases/download}"
-    asset="anygit-$target.tar.gz"
-    tmp="$(mktemp -d 2>/dev/null || mktemp -d -t anygit)" || die "cannot create a temp dir"
+    base="${REVISOR_DOWNLOAD_BASE:-https://github.com/$REPO/releases/download}"
+    asset="revisor-$target.tar.gz"
+    tmp="$(mktemp -d 2>/dev/null || mktemp -d -t revisor)" || die "cannot create a temp dir"
     trap 'rm -rf "$tmp"' EXIT
     trap 'rm -rf "$tmp"; exit 130' INT TERM
 
@@ -177,21 +177,21 @@ main() {
 
     tar -xzf "$tmp/$asset" -C "$tmp" || die "could not extract $asset"
     src=""
-    for f in "$tmp/anygit" "$tmp"/*/anygit; do
+    for f in "$tmp/revisor" "$tmp"/*/revisor; do
         if [ -f "$f" ]; then src="$f"; break; fi
     done
-    [ -n "$src" ] || die "archive does not contain an anygit binary"
+    [ -n "$src" ] || die "archive does not contain an revisor binary"
 
     mkdir -p "$INSTALL_DIR" 2>/dev/null || die "cannot create $INSTALL_DIR (try --dir or run with sudo)"
-    staged="$INSTALL_DIR/.anygit.tmp.$$"
+    staged="$INSTALL_DIR/.revisor.tmp.$$"
     if ! cp "$src" "$staged" 2>/dev/null; then
         die "cannot write to $INSTALL_DIR (permission denied?). Use --dir DIR or: curl -fsSL ... | sudo sh -s -- --dir /usr/local/bin"
     fi
-    if ! { chmod 755 "$staged" && mv -f "$staged" "$INSTALL_DIR/anygit"; }; then
+    if ! { chmod 755 "$staged" && mv -f "$staged" "$INSTALL_DIR/revisor"; }; then
         rm -f "$staged"
         die "could not move the binary into $INSTALL_DIR"
     fi
-    finish "$INSTALL_DIR/anygit"
+    finish "$INSTALL_DIR/revisor"
 }
 
 main "$@"

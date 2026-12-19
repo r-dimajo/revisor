@@ -1,5 +1,5 @@
 [package]
-name = "anygit"
+name = "revisor"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
@@ -11,12 +11,22 @@ libc = "0.2.191"
 ratatui = "0.30"
 serde_json = "1.0.157"
 similar = "3"
-syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"], optional = true }
 toml = "0.9"
-two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"], optional = true }
 unicode-width = "0.2.3"
+vt100 = "0.18.1"
+
+[features]
+default = []
+# Precise highlighting with the grammars bat ships (~200 languages). Adds a few
+# MB to the binary and ~15 MB of memory; the default built-in highlighter does not.
+syntect = ["dep:syntect", "dep:two-face"]
 
 [profile.release]
-lto = "thin"
+# Small over fast: revisor must fit small machines, and a TUI is not CPU bound.
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = true

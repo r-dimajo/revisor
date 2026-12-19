@@ -1,4 +1,4 @@
-# Example anygit theme. Install with:  anygit theme-install themes/synthwave-night.toml
+# Example revisor theme. Install with:  revisor theme-install themes/synthwave-night.toml
 # Only bg, fg and accent are required; every other color is derived when omitted.
 # Colors: "#rrggbb", ANSI names ("red", "lightblue", "darkgray"), 256-color indexes ("236"), or "reset".
 # You can also start from a built-in theme:  extends = "tokyo-night"

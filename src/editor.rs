@@ -123,7 +123,7 @@ pub struct Editor {
     /// Cursor column in chars.
     pub col: usize,
     /// Display column kept while moving up and down.
-    want_x: Option<usize>,
+    pub want_x: Option<usize>,
     /// Selection anchor; the selection runs from here to the cursor.
     pub anchor: Option<Pos>,
     /// First visible row (index into `vrows`).
@@ -160,7 +160,7 @@ pub struct Editor {
     /// One indentation level: "\t" or N spaces.
     pub indent: String,
     pub tabw: usize,
-    pub syntax: Option<&'static syntect::parsing::SyntaxReference>,
+    pub syntax: Option<&'static syntax::Lang>,
     hl_states: Vec<Highlighter>,
     hl_spans: Vec<Spans>,
     base_spans: Vec<Spans>,

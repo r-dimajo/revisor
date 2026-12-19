@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const REPO: &str = "r-dimajo/anygit";
+pub const REPO: &str = "r-dimajo/revisor";
 
 /// A published release.
 #[derive(Clone, Debug)]
@@ -27,7 +27,7 @@ pub fn current_version() -> &'static str {
 }
 
 /// Path of the running binary. After the file was replaced, Linux reports
-/// "/path/anygit (deleted)": the path itself is what we want.
+/// "/path/revisor (deleted)": the path itself is what we want.
 pub fn exe_path() -> std::io::Result<PathBuf> {
     let p = std::env::current_exe()?;
     let s = p.to_string_lossy();
@@ -38,7 +38,7 @@ pub fn exe_path() -> std::io::Result<PathBuf> {
 }
 
 fn user_agent() -> String {
-    format!("anygit/{}", current_version())
+    format!("revisor/{}", current_version())
 }
 
 /// GET `url`. Returns the body, or `Ok(None)` on HTTP 404.
@@ -86,8 +86,8 @@ fn parse_release(json: &[u8]) -> Result<Release, String> {
 
 /// Newer release if any. Blocking (call from a background thread).
 pub fn check_latest() -> Result<Option<Release>, String> {
-    // ANYGIT_RELEASE_API (with ANYGIT_DOWNLOAD_BASE) points at a mirror or a test server.
-    let api = std::env::var("ANYGIT_RELEASE_API").unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"));
+    // REVISOR_RELEASE_API (with REVISOR_DOWNLOAD_BASE) points at a mirror or a test server.
+    let api = std::env::var("REVISOR_RELEASE_API").unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"));
     let Some(body) = fetch(&api, 5)? else {
         return Ok(None); // no releases published yet
     };
@@ -104,9 +104,9 @@ fn now() -> u64 {
 }
 
 /// Automatic background check allowed now? No if disabled by config
-/// (`check_updates = false`) or `ANYGIT_NO_UPDATE_CHECK`, or checked < 24 h ago.
+/// (`check_updates = false`) or `REVISOR_NO_UPDATE_CHECK`, or checked < 24 h ago.
 pub fn should_check_now() -> bool {
-    if std::env::var_os("ANYGIT_NO_UPDATE_CHECK").is_some() {
+    if std::env::var_os("REVISOR_NO_UPDATE_CHECK").is_some() {
         return false;
     }
     if let Some(toml::Value::Boolean(false)) = crate::theme::config_get("check_updates") {
@@ -157,11 +157,11 @@ impl Drop for TempDir {
 pub fn install(release: &Release) -> Result<PathBuf, String> {
     let cargo_hint = format!("build it from source with: cargo install --locked --git https://github.com/{REPO}");
     let target = target().ok_or_else(|| format!("no prebuilt binary for {}/{}; {cargo_hint}", std::env::consts::OS, std::env::consts::ARCH))?;
-    let base = std::env::var("ANYGIT_DOWNLOAD_BASE").unwrap_or_else(|_| format!("https://github.com/{REPO}/releases/download"));
-    let asset = format!("anygit-{target}.tar.gz");
+    let base = std::env::var("REVISOR_DOWNLOAD_BASE").unwrap_or_else(|_| format!("https://github.com/{REPO}/releases/download"));
+    let asset = format!("revisor-{target}.tar.gz");
     let url = format!("{}/{}/{asset}", base.trim_end_matches('/'), release.tag);
 
-    let tmp = TempDir(std::env::temp_dir().join(format!("anygit-update-{}-{}", std::process::id(), now())));
+    let tmp = TempDir(std::env::temp_dir().join(format!("revisor-update-{}-{}", std::process::id(), now())));
     std::fs::create_dir_all(&tmp.0).map_err(|e| format!("cannot create temp dir: {e}"))?;
     let archive = tmp.0.join(&asset);
 
@@ -180,14 +180,14 @@ pub fn install(release: &Release) -> Result<PathBuf, String> {
     if !st.status.success() {
         return Err(format!("cannot extract {asset}: {}", String::from_utf8_lossy(&st.stderr).trim()));
     }
-    let new_bin = [out.join("anygit"), out.join(format!("anygit-{target}")).join("anygit")]
+    let new_bin = [out.join("revisor"), out.join(format!("revisor-{target}")).join("revisor")]
         .into_iter()
         .find(|p| p.is_file())
-        .ok_or("archive does not contain an anygit binary")?;
+        .ok_or("archive does not contain an revisor binary")?;
 
     let exe = exe_path().and_then(|p| p.canonicalize()).map_err(|e| format!("cannot locate the running binary: {e}"))?;
     let dir = exe.parent().ok_or("running binary has no parent directory")?;
-    let staged = dir.join(format!(".anygit.update.{}", std::process::id()));
+    let staged = dir.join(format!(".revisor.update.{}", std::process::id()));
     let denied = |e: std::io::Error| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             format!(
@@ -275,12 +275,12 @@ mod tests {
 
     #[test]
     fn release_json() {
-        let json = br#"{"url":"https://api.github.com/repos/r-dimajo/anygit/releases/1","html_url":"https://github.com/r-dimajo/anygit/releases/tag/v0.2.0",
-            "tag_name":"v0.2.0","name":"anygit 0.2.0","draft":false,"prerelease":false,"assets":[{"name":"anygit-x86_64-unknown-linux-musl.tar.gz"}]}"#;
+        let json = br#"{"url":"https://api.github.com/repos/r-dimajo/revisor/releases/1","html_url":"https://github.com/r-dimajo/revisor/releases/tag/v0.2.0",
+            "tag_name":"v0.2.0","name":"revisor 0.2.0","draft":false,"prerelease":false,"assets":[{"name":"revisor-x86_64-unknown-linux-musl.tar.gz"}]}"#;
         let r = parse_release(json).unwrap();
         assert_eq!(r.version, "0.2.0");
         assert_eq!(r.tag, "v0.2.0");
-        assert_eq!(r.url, "https://github.com/r-dimajo/anygit/releases/tag/v0.2.0");
+        assert_eq!(r.url, "https://github.com/r-dimajo/revisor/releases/tag/v0.2.0");
         assert!(parse_release(b"{\"message\":\"Not Found\"}").is_err());
         assert!(parse_release(b"<html>").is_err());
     }

@@ -1,7 +1,7 @@
 //! Rendering. Everything is painted straight into the buffer so that every
 //! clickable thing can register a precise hit rectangle for the mouse.
 
-use crate::app::{App, Areas, Bottom, COL_NAMES, DRow, DiffKind, Editing, Hit, Mode, OutBtn, OutKind, Pane, ScmBtn, ScmRow, Split, StateBtn, Tool, UNCOMMITTED};
+use crate::app::{App, Areas, COL_NAMES, DRow, DiffKind, Editing, Hit, Mode, OutBtn, OutKind, Pane, ScmBtn, ScmRow, StateBtn, Tool, UNCOMMITTED};
 use crate::git::{Group, NodeKind, RefKind, RepoState};
 use crate::graph;
 use crate::icons;
@@ -101,22 +101,87 @@ fn frame_box(buf: &mut Buffer, r: Rect, title: &str, right: &str, focused: bool,
 }
 
 /// A pane frame whose title starts with an htop-style section number badge.
-fn pane_box(app: &mut App, buf: &mut Buffer, r: Rect, n: u8, title: &str, right: &str, focused: bool, th: &Theme) -> Rect {
-    // "×" in the top-right corner hides the pane (its number brings it back).
-    let right = if right.is_empty() { "×".to_string() } else { format!("{right}  ×") };
-    let inner = frame_box(buf, r, &format!("{n} {title}"), &right, focused, th);
-    if r.width > 30 && app.maximized.is_none() {
-        let x = r.right().saturating_sub(4);
-        let close = Rect { x, y: r.y, width: 3, height: 1 };
-        let st = if hovered(app, close) { Style::new().fg(th.fg).bg(th.hover).add_modifier(Modifier::BOLD) } else { fg(th.dim) };
-        put(buf, x, r.y, 3, " × ", st);
-        app.hits.push((close, Hit::HidePane(n)));
+/// Title details of a view, after its group's tabs: `suffix` on the left,
+/// `right` before the close button. Returns the inner area.
+fn pane_box(app: &mut App, buf: &mut Buffer, r: Rect, suffix: &str, right: &str, th: &Theme) -> Rect {
+    let inner = Rect { x: r.x + 1, y: r.y + 1, width: r.width.saturating_sub(2), height: r.height.saturating_sub(2) };
+    let x = app.tabs_end;
+    let end = r.right().saturating_sub(6);
+    let mut rx = end;
+    if !right.is_empty() {
+        let rw = right.width() as u16 + 2;
+        if x + rw + 4 < end {
+            rx = end - rw;
+            put(buf, rx, r.y, rw, &format!(" {right} "), fg(th.dim));
+        }
     }
-    if r.width > 8 {
-        let badge = Rect { x: r.x + 2, y: r.y, width: 3, height: 1 };
-        let st = if focused { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim).add_modifier(Modifier::BOLD) };
-        put(buf, badge.x, badge.y, 3, &format!(" {n} "), st);
-        app.hits.push((badge, Hit::Section(n)));
+    if !suffix.is_empty() {
+        put_trunc(buf, x, r.y, rx.saturating_sub(x + 1), &format!("{suffix} "), fg(th.dim));
+    }
+    inner
+}
+
+/// Frame of a group with its tabs on the top border ("1 REPOSITORIES", or
+/// several "4 CHANGES  5 OUTPUT  8 TERMINAL") and a × that closes the active view.
+fn group_frame(app: &mut App, buf: &mut Buffer, r: Rect, tabs: &[Pane], active: Pane, th: &Theme) -> Rect {
+    let focused = tabs.contains(&app.focus) && app.focus == active;
+    let inner = frame_box(buf, r, "", "", focused, th);
+    let y = r.y;
+    let mut x = r.x + 2;
+    let errs = app.out.unseen_errors;
+    // Labels shrink when the tabs do not fit: full titles, short names, numbers only.
+    let label = |v: Pane, level: u8| -> String {
+        let base = match level {
+            0 => v.title().to_string(),
+            1 => v.short().to_uppercase(),
+            _ => String::new(),
+        };
+        if v == Pane::Output && errs > 0 && level < 2 { format!("{base} ✗{errs}") } else { base }
+    };
+    let room = r.width.saturating_sub(10);
+    let width_at = |level: u8| -> u16 { tabs.iter().map(|v| 3 + label(*v, level).width() as u16 + if level < 2 { 2 } else { 0 }).sum() };
+    let level = (0..3).find(|l| width_at(*l) <= room || *l == 2).unwrap_or(2);
+    for v in tabs {
+        let v = *v;
+        let is_active = v == active;
+        if x + 4 > r.right().saturating_sub(4) {
+            break;
+        }
+        let sx = x;
+        let nst = if is_active && focused { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim).add_modifier(Modifier::BOLD) };
+        x += put(buf, x, y, 3, &format!(" {} ", v.number()), nst);
+        let l = label(v, if is_active && level == 2 { 1 } else { level });
+        if !l.is_empty() {
+            let w = l.width() as u16 + 2;
+            let tr = Rect { x, y, width: w, height: 1 };
+            let dragging_this = app.tab_drag.is_some_and(|(d, _, _, moved)| d == v && moved);
+            let st = if dragging_this {
+                Style::new().fg(th.on_accent).bg(th.accent)
+            } else if is_active {
+                let st = Style::new().fg(if focused { th.accent } else { th.fg }).add_modifier(Modifier::BOLD);
+                if tabs.len() > 1 { st.add_modifier(Modifier::UNDERLINED) } else { st }
+            } else if v == Pane::Output && errs > 0 {
+                bold(th.red)
+            } else if hovered(app, tr) {
+                Style::new().fg(th.fg).bg(th.hover)
+            } else {
+                fg(th.dim)
+            };
+            x += put(buf, x, y, w.min(r.right().saturating_sub(x + 4)), &format!(" {l} "), st);
+        }
+        app.hits.push((Rect { x: sx, y, width: x - sx, height: 1 }, Hit::Tab(v)));
+        if v != *tabs.last().unwrap_or(&v) {
+            x += put(buf, x, y, 1, "─", fg(if focused { th.accent } else { th.border }));
+        }
+    }
+    app.tabs_end = x;
+    // × closes the active view (its number brings it back).
+    if r.width > 24 && app.maximized.is_none() {
+        let cx = r.right().saturating_sub(4);
+        let close = Rect { x: cx, y, width: 3, height: 1 };
+        let st = if hovered(app, close) { Style::new().fg(th.fg).bg(th.hover).add_modifier(Modifier::BOLD) } else { fg(th.dim) };
+        put(buf, cx, y, 3, " × ", st);
+        app.hits.push((close, Hit::CloseView(active)));
     }
     inner
 }
@@ -195,67 +260,40 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
 // Layout
 // ---------------------------------------------------------------------------
 
-fn compute_areas(app: &App, area: Rect) -> Areas {
+fn compute_areas(app: &mut App, area: Rect) -> Areas {
     let mut a = Areas::default();
     let main = Rect { height: area.height.saturating_sub(1), ..area };
     a.main = main;
     a.status = Rect { y: area.bottom().saturating_sub(1), height: 1, ..area };
-    if let Some(p) = app.maximized {
-        match p {
-            Pane::Repos => a.repos = main,
-            Pane::Scm => a.scm = main,
-            Pane::Graph => a.graph = main,
-            Pane::Diff => a.diff = main,
+    app.placed = match app.maximized.and_then(|m| app.dock.group_of(m).map(|g| g.id)) {
+        // Zoom: the focused view's group fills the screen.
+        Some(g) => crate::dock::Placed { groups: vec![(g, main)], borders: vec![] },
+        None => app.dock.place(main),
+    };
+    for (gid, r) in app.placed.groups.clone() {
+        if let Some(g) = app.dock.group(gid) {
+            let v = g.view();
+            a.views[v.number() as usize - 1] = r;
         }
-        return a;
     }
-    [a.repos, a.scm, a.graph, a.diff] = pane_rects(app, main);
-    a.right = a.graph.union(a.diff);
+    a.repos = a.of(Pane::Repos);
+    a.scm = a.of(Pane::Scm);
+    a.graph = a.of(Pane::Graph);
+    a.diff = a.of(Pane::Changes);
     a
 }
 
-/// Where each visible pane goes (Repositories, Source Control, Graph, Changes),
-/// ignoring zoom. Hidden panes get an empty rectangle and their neighbours grow.
-pub fn pane_rects(app: &App, main: Rect) -> [Rect; 4] {
-    let v = |p| app.visible(p);
-    let has_left = v(Pane::Repos) || v(Pane::Scm);
-    let has_right = v(Pane::Graph) || v(Pane::Diff);
-    let (left, right) = match (has_left, has_right) {
-        (true, true) => {
-            let side_w = ((main.width as f32 * app.side).round() as u16).clamp(20.min(main.width), main.width.saturating_sub(30).max(20.min(main.width)));
-            (Rect { width: side_w, ..main }, Rect { x: main.x + side_w, width: main.width - side_w, ..main })
+/// Color the frame line characters in `r` (not text drawn over the frame).
+fn tint_frame(buf: &mut Buffer, r: Rect, c: Color) {
+    for y in r.top()..r.bottom() {
+        for x in r.left()..r.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                if matches!(cell.symbol(), "─" | "│" | "╭" | "╮" | "╰" | "╯") {
+                    cell.set_fg(c);
+                }
+            }
         }
-        (true, false) => (main, Rect::default()),
-        _ => (Rect::default(), main),
-    };
-    let (mut repos, mut scm) = (Rect::default(), Rect::default());
-    match (v(Pane::Repos), v(Pane::Scm)) {
-        (true, true) => {
-            let rh = ((left.height as f32 * app.repos_h).round() as u16).clamp(3.min(left.height), left.height.saturating_sub(6).max(3.min(left.height)));
-            repos = Rect { height: rh, ..left };
-            scm = Rect { y: left.y + rh, height: left.height - rh, ..left };
-        }
-        (true, false) => repos = left,
-        (false, true) => scm = left,
-        _ => {}
     }
-    let (mut graph, mut diff) = (Rect::default(), Rect::default());
-    match (v(Pane::Graph), v(Pane::Diff)) {
-        (true, true) if app.beside => {
-            let dw = ((right.width as f32 * app.diff_w).round() as u16).clamp(20.min(right.width), right.width.saturating_sub(20).max(20.min(right.width)));
-            graph = Rect { width: right.width - dw, ..right };
-            diff = Rect { x: right.x + right.width - dw, width: dw, ..right };
-        }
-        (true, true) => {
-            let gh = ((right.height as f32 * (1.0 - app.diff_h)).round() as u16).clamp(5.min(right.height), right.height.saturating_sub(3).max(5.min(right.height)));
-            graph = Rect { height: gh, ..right };
-            diff = Rect { y: right.y + gh, height: right.height - gh, ..right };
-        }
-        (true, false) => graph = right,
-        (false, true) => diff = right,
-        _ => {}
-    }
-    [repos, scm, graph, diff]
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -265,50 +303,78 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let buf = f.buffer_mut();
     fill(buf, area, Style::new().bg(th.bg).fg(th.fg));
     let mut a = compute_areas(app, area);
-    for (r, p) in [(a.repos, Pane::Repos), (a.scm, Pane::Scm), (a.graph, Pane::Graph), (a.diff, Pane::Diff)] {
-        if r.width > 0 && r.height > 0 {
-            app.hits.push((r, Hit::Pane(p)));
-        }
-    }
     app.areas = a;
     let mut cursor: Option<(u16, u16)> = None;
-    if a.repos.area() > 0 {
-        draw_repos(app, buf, a.repos, &th);
+    // Hit order (the last one pushed wins): whole groups, then the second frame
+    // line of every border (so tabs and buttons drawn on it stay clickable), then
+    // the groups' content, then the first frame line of every border.
+    for (gid, r) in app.placed.groups.clone() {
+        if let Some(g) = app.dock.group(gid) {
+            app.hits.push((r, Hit::Pane(g.view())));
+        }
     }
-    if a.scm.area() > 0 {
-        cursor = cursor.or(draw_scm(app, buf, a.scm, &th, &mut a));
+    for b in app.placed.borders.clone() {
+        app.hits.push((b.rect2, Hit::Splitter(crate::app::Split::Dock(crate::dock::Border { grab: 1, ..b }))));
     }
-    if a.graph.area() > 0 {
-        cursor = cursor.or(draw_graph(app, buf, a.graph, &th, &mut a));
-    }
-    if a.diff.area() > 0 {
-        cursor = cursor.or(draw_diff(app, buf, a.diff, &th, &mut a));
+    for (gid, r) in app.placed.groups.clone() {
+        let Some(g) = app.dock.group(gid).cloned() else { continue };
+        if r.width < 4 || r.height < 2 {
+            continue;
+        }
+        let v = g.view();
+        group_frame(app, buf, r, &g.tabs, v, &th);
+        let c = match v {
+            Pane::Repos => {
+                draw_repos(app, buf, r, &th);
+                None
+            }
+            Pane::Scm => draw_scm(app, buf, r, &th, &mut a),
+            Pane::Graph => draw_graph(app, buf, r, &th, &mut a),
+            Pane::Changes => draw_diff(app, buf, r, &th, &mut a),
+            Pane::Output => {
+                let inner = Rect { x: r.x + 1, y: r.y + 1, width: r.width.saturating_sub(2), height: r.height.saturating_sub(2) };
+                let te = app.tabs_end;
+                draw_output(app, buf, r, inner, te, &th);
+                a.out_body = inner;
+                None
+            }
+            Pane::Explorer => draw_explorer(app, buf, r, &th),
+            Pane::Search => draw_search(app, buf, r, &th),
+            Pane::Terminal => draw_terminal(app, buf, r, &th),
+        };
+        if app.focus == v {
+            cursor = cursor.or(c);
+        }
     }
     app.areas = a;
-    // Splitters (drag the borders with the mouse).
-    if app.maximized.is_none() {
-        let m = a.main;
-        let left = a.repos.union(a.scm);
-        // Only the borders between two visible panes can be dragged.
-        let side = (left.area() > 0 && a.right.area() > 0).then(|| Rect { x: left.right().saturating_sub(1), y: m.y, width: 1, height: m.height });
-        let repos_scm = (a.repos.area() > 0 && a.scm.area() > 0).then(|| Rect { x: a.repos.x, y: a.repos.bottom().saturating_sub(1), width: a.repos.width, height: 1 });
-        let graph_diff = (a.graph.area() > 0 && a.diff.area() > 0).then(|| {
-            if app.beside {
-                Rect { x: a.graph.right().saturating_sub(1), y: a.graph.y, width: 1, height: a.graph.height }
-            } else {
-                Rect { x: a.graph.x, y: a.graph.bottom().saturating_sub(1), width: a.graph.width, height: 1 }
-            }
-        });
-        for (r, s) in [(side, Split::Side), (repos_scm, Split::ReposScm), (graph_diff, Split::GraphDiff)] {
-            let Some(r) = r else { continue };
-            // A little wider than the border line, to be easy to grab.
-            // Only the border line itself: the row below is the next pane's title
-            // (tabs, toggles), which must stay clickable.
-            app.hits.push((r, Hit::Splitter(s)));
-            if app.drag == Some(s) {
-                buf.set_style(r, fg(th.accent));
+    // Borders between groups: drag them with the mouse.
+    for b in app.placed.borders.clone() {
+        app.hits.push((b.rect, Hit::Splitter(crate::app::Split::Dock(b))));
+        let dragging = matches!(app.drag, Some(crate::app::Split::Dock(d)) if d.split == b.split && d.k == b.k);
+        if dragging || app.hover.is_some_and(|(x, y)| b.rect.contains(Position { x, y }) || b.rect2.contains(Position { x, y }) && matches!(app.hit_at(x, y), Some(Hit::Splitter(_)))) {
+            for r in [b.rect, b.rect2] {
+                tint_frame(buf, r, th.accent);
             }
         }
+    }
+    // A tab being dragged: show where it would land.
+    if let (Some((v, _, _, true)), Some((to, r))) = (app.tab_drag, app.drop_target) {
+        let tint = theme::blend(th.accent, th.bg, 0.75);
+        for yy in r.top()..r.bottom() {
+            for xx in r.left()..r.right() {
+                if let Some(c) = buf.cell_mut((xx, yy)) {
+                    c.set_bg(tint);
+                }
+            }
+        }
+        let what = match to {
+            crate::dock::Drop::Tab(_) => "as a tab here",
+            crate::dock::Drop::Side(..) => "beside",
+            crate::dock::Drop::Edge(_) => "along the screen edge",
+        };
+        let label = format!(" {} {what} ", v.title());
+        let lw = (label.width() as u16).min(r.width);
+        put(buf, r.x + r.width.saturating_sub(lw) / 2, r.y + r.height / 2, lw, &label, Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD));
     }
     draw_status(app, buf, a.status, &th);
     if app.help {
@@ -333,7 +399,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 fn draw_repos(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let focused = app.focus == Pane::Repos;
-    let inner = pane_box(app, buf, r, 1, "REPOSITORIES", &format!("{}", app.repos.len()), focused, th);
+    let _ = focused;
+    let inner = pane_box(app, buf, r, "", &format!("{}", app.repos.len()), th);
     if inner.height == 0 {
         return;
     }
@@ -415,11 +482,8 @@ fn draw_repos(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
 
 fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Areas) -> Option<(u16, u16)> {
     let focused = app.focus == Pane::Scm;
-    let title = match app.repo() {
-        Some(rp) => format!("SOURCE CONTROL · {}", rp.name),
-        None => "SOURCE CONTROL".into(),
-    };
-    let inner = pane_box(app, buf, r, 2, &title, "", focused, th);
+    let title = app.repo().map(|rp| format!("· {}", rp.name)).unwrap_or_default();
+    let inner = pane_box(app, buf, r, &title, "", th);
     if inner.height < 4 || inner.width < 10 {
         return None;
     }
@@ -556,7 +620,9 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
                 let chev = if collapsed { "›" } else { "⌄" };
                 put(buf, rr.x + 1, yy, 2, chev, fg(th.dim));
                 put(buf, rr.x + 3, yy, rr.width.saturating_sub(10), name, bold(th.fg));
-                let count = format!(" {} ", st.group(g).len());
+                // "2/5" once some files are reviewed.
+                let n_rev = app.repo().map(|r| st.group(g).iter().filter(|f| r.reviewed.is(&f.path)).count()).unwrap_or(0);
+                let count = if n_rev > 0 { format!(" ✓{n_rev}/{} ", st.group(g).len()) } else { format!(" {} ", st.group(g).len()) };
                 let cw = count.width() as u16;
                 let cx = rr.right().saturating_sub(cw + 1);
                 put(buf, cx, yy, cw, &count, Style::new().fg(th.fg).bg(th.sel_dim));
@@ -586,10 +652,22 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
             ScmRow::File(g, k, depth) => {
                 let Some(fe) = st.group(g).get(k) else { continue };
                 let tree = app.tree_view;
+                // Reviewed checkbox in the left margin.
+                let reviewed = app.repo().is_some_and(|r| r.reviewed.is(&fe.path));
+                let cb = Rect { x: rr.x, y: yy, width: 3, height: 1 };
+                let cb_hov = hovered(app, cb);
+                {
+                    let st = if reviewed { bold(th.green) } else if cb_hov { bold(th.fg) } else { fg(th.faint) };
+                    put(buf, rr.x + 1, yy, 1, if reviewed { "✓" } else { "☐" }, st);
+                }
+                app.hits.push((cb, Hit::ScmReviewed(ri)));
                 let sc = theme::status_color(fe.code);
                 let mut name_style = fg(sc);
                 if fe.code == 'D' {
                     name_style = name_style.add_modifier(Modifier::CROSSED_OUT);
+                }
+                if reviewed {
+                    name_style = name_style.add_modifier(Modifier::DIM);
                 }
                 let letter_x = rr.right().saturating_sub(2);
                 put(buf, letter_x, yy, 1, &fe.code.to_string(), bold(sc));
@@ -790,10 +868,10 @@ fn columns(inner: Rect, lanes: usize, prefs: [u16; 4]) -> Cols {
 fn draw_graph(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Areas) -> Option<(u16, u16)> {
     let focused = app.focus == Pane::Graph;
     let (title, right) = match app.repo() {
-        Some(rp) => (format!("GIT GRAPH · {}", rp.name), format!("⎇ {}", rp.branch_label())),
-        None => ("GIT GRAPH".into(), String::new()),
+        Some(rp) => (format!("· {}", rp.name), format!("⎇ {}", rp.branch_label())),
+        None => (String::new(), String::new()),
     };
-    let inner = pane_box(app, buf, r, 3, &title, &right, focused, th);
+    let inner = pane_box(app, buf, r, &title, &right, th);
     if inner.height < 3 || inner.width < 20 {
         return None;
     }
@@ -1197,52 +1275,27 @@ fn draw_detail_line(app: &App, buf: &mut Buffer, r: Rect, k: usize, dh: usize, t
 
 /// Bottom-right panel with VSCode-like tabs: CHANGES (diff) and OUTPUT (git log).
 fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Areas) -> Option<(u16, u16)> {
-    let focused = app.focus == Pane::Diff;
-    let inner = frame_box(buf, r, "", "", focused, th);
-    areas.diff_body = inner;
+    let mut inner = Rect { x: r.x + 1, y: r.y + 1, width: r.width.saturating_sub(2), height: r.height.saturating_sub(2) };
     if r.width < 20 {
+        areas.diff_body = inner;
         return None;
     }
-    // Tabs on the top border
+    // Open files, as tabs, above the text.
+    if !app.ed_tabs.is_empty() && inner.height > 3 {
+        draw_file_tabs(app, buf, row(inner, inner.y), th);
+        inner.y += 1;
+        inner.height -= 1;
+    }
+    areas.diff_body = inner;
     let y = r.y;
-    let mut x = r.x + 2;
-    let errs = app.out.unseen_errors;
-    let first = "CHANGES";
-    let tabs: [(String, Bottom); 2] = [(first.into(), Bottom::Changes), (if errs > 0 { format!("OUTPUT ✗{errs}") } else { "OUTPUT".into() }, Bottom::Output)];
-    for (ti, (label, b)) in tabs.into_iter().enumerate() {
-        let active = app.bottom == b;
-        let num = format!(" {} ", ti + 4);
-        let nst = if active && focused { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim).add_modifier(Modifier::BOLD) };
-        put(buf, x, y, 3, &num, nst);
-        app.hits.push((Rect { x, y, width: 3, height: 1 }, Hit::Section(ti as u8 + 4)));
-        x += 3;
-        let w = label.width() as u16 + 1;
-        let tr = Rect { x, y, width: w, height: 1 };
-        let st = if active {
-            Style::new().fg(if focused { th.accent } else { th.fg }).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-        } else if b == Bottom::Output && errs > 0 {
-            bold(th.red)
-        } else if hovered(app, tr) {
-            Style::new().fg(th.fg).bg(th.hover)
-        } else {
-            fg(th.dim)
-        };
-        put(buf, x, y, w, &format!("{label} "), st);
-        app.hits.push((tr, Hit::BottomTab(b)));
-        x += w + 1;
-    }
-    if app.bottom == Bottom::Output {
-        draw_output(app, buf, r, inner, x, th);
-        areas.out_body = inner;
-        return None;
-    }
+    let x = app.tabs_end;
     if app.show_editor() {
         return draw_editor(app, buf, r, inner, x, th, areas);
     }
     // Back to the file view.
     if app.editor.is_some() && r.width > 50 {
         let label = "☑ Patch";
-        let bx = r.right().saturating_sub(label.width() as u16 + 16);
+        let bx = r.right().saturating_sub(label.width() as u16 + 20);
         button(app, buf, bx, y, label.width() as u16 + 2, label, Hit::EditorPatch, th);
     }
     let d = &app.diff;
@@ -1254,10 +1307,10 @@ fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut A
     let right = if d.lines.is_empty() { String::new() } else { format!(" +{adds} −{dels} ") };
     let rw = right.width() as u16;
     if !d.title.is_empty() {
-        put_trunc(buf, x, y, r.right().saturating_sub(x + rw + 3), &format!(" {} ", d.title), fg(th.dim));
+        put_trunc(buf, x, y, r.right().saturating_sub(x + rw + 7), &format!(" {} ", d.title), fg(th.dim));
     }
     if rw > 0 && r.width > rw + 4 {
-        put(buf, r.right() - rw - 2, y, rw, &right, fg(th.dim));
+        put(buf, r.right().saturating_sub(rw + 6), y, rw, &right, fg(th.dim));
     }
 
     if inner.height == 0 {
@@ -1317,7 +1370,7 @@ fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut A
         }
     }
     scrollbar(buf, inner, d.lines.len(), scroll, th);
-    if focused && inner.height > 1 && r.width > 60 && app.editor.is_some() {
+    if app.focus == Pane::Changes && inner.height > 1 && r.width > 60 && app.editor.is_some() {
         let hint = " x File view ";
         put(buf, r.right().saturating_sub(hint.width() as u16 + 2), r.bottom() - 1, hint.width() as u16, hint, fg(th.dim));
     }
@@ -1329,9 +1382,87 @@ fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut A
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
+/// The editor's file tabs: name (italic while it is a preview), ● when unsaved, ×.
+fn draw_file_tabs(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
+    fill(buf, r, Style::new().bg(th.sel_dim));
+    let focused = app.focus == Pane::Changes;
+    let cur = app.ed_tab;
+    let names: Vec<String> = app.ed_tabs.iter().map(|t| t.path.rsplit('/').next().unwrap_or(&t.path).to_string()).collect();
+    let labels: Vec<String> = app
+        .ed_tabs
+        .iter()
+        .enumerate()
+        .map(|(k, t)| {
+            // Same name twice: add the folder or repository to tell them apart.
+            let dup = names.iter().filter(|n| **n == names[k]).count() > 1;
+            let mut l = names[k].clone();
+            if dup {
+                let dir = t.path.rsplit_once('/').map(|(d, _)| d.rsplit('/').next().unwrap_or(d)).unwrap_or("");
+                let repo = app.repos.iter().find(|r| r.id == t.repo).map(|r| r.name.as_str()).unwrap_or("");
+                let same_repo = app.ed_tabs.iter().zip(&names).filter(|(o, n)| **n == names[k] && o.repo == t.repo).count() > 1;
+                l = format!("{l} · {}", if same_repo && !dir.is_empty() { dir } else { repo });
+            }
+            if t.src != "Working Tree" {
+                l = format!("{l} ({})", t.src);
+            }
+            l
+        })
+        .collect();
+    // Tab widths: " icon name ×"; scroll so the shown tab is visible.
+    let icon_w = |p: &str| if icons::for_path(p).is_some() { 2 } else { 0 };
+    let widths: Vec<u16> = labels.iter().zip(&app.ed_tabs).map(|(l, t)| 1 + icon_w(&t.path) + l.width() as u16 + 3).collect();
+    let mut first = 0;
+    while first < cur && widths[first..=cur].iter().sum::<u16>() > r.width {
+        first += 1;
+    }
+    let mut x = r.x;
+    for k in first..app.ed_tabs.len() {
+        let w = widths[k];
+        if x + w > r.right() {
+            break;
+        }
+        let t = &app.ed_tabs[k];
+        let tr = Rect { x, y: r.y, width: w, height: 1 };
+        let active = k == cur;
+        let hov = hovered(app, tr);
+        let bgc = if active { th.bg } else if hov { th.hover } else { th.sel_dim };
+        fill(buf, tr, Style::new().bg(bgc));
+        if active {
+            put(buf, x, r.y, 1, "▎", fg(if focused { th.accent } else { th.dim }));
+        }
+        let mut cx = x + 1;
+        if let Some(ic) = icons::for_path(&t.path) {
+            put(buf, cx, r.y, 1, ic.glyph, Style::new().fg(icon_color(ic, th)).bg(bgc));
+            cx += 2;
+        }
+        let mut st = Style::new().bg(bgc).fg(if active { th.fg } else { th.dim });
+        if active {
+            st = st.add_modifier(Modifier::BOLD);
+        }
+        if !t.pinned {
+            st = st.add_modifier(Modifier::ITALIC);
+        }
+        cx += put(buf, cx, r.y, w.saturating_sub(cx - x), &labels[k], st);
+        let unsaved = app.unsaved(t.repo, &t.path);
+        let close = Rect { x: cx + 1, y: r.y, width: 1, height: 1 };
+        app.hits.push((tr, Hit::EdTab(k)));
+        if unsaved && !hovered(app, close) {
+            put(buf, cx + 1, r.y, 1, "●", Style::new().fg(th.yellow).bg(bgc));
+        } else if active || hov {
+            let cst = if hovered(app, close) { Style::new().fg(th.fg).bg(th.hover).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.dim).bg(bgc) };
+            put(buf, cx + 1, r.y, 1, "×", cst);
+        }
+        app.hits.push((close, Hit::EdTabClose(k)));
+        x += w;
+    }
+    if first > 0 {
+        put(buf, r.x, r.y, 1, "‹", Style::new().fg(th.dim).bg(th.sel_dim));
+    }
+}
+
 fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: u16, th: &Theme, areas: &mut Areas) -> Option<(u16, u16)> {
     use crate::editor::{Mark, VRow, disp_col};
-    let focused = app.focus == Pane::Diff;
+    let focused = app.focus == Pane::Changes;
     let ed = app.editor.as_mut()?;
     ed.refresh_diff();
     ed.hl_pending = false;
@@ -1354,10 +1485,10 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
     let rw = right.width() as u16;
     // The title comes first: the toggles (also in the F9 menu) only when they fit.
     // The toggles come before the title details: the path gets truncated instead.
-    let show_toggles = r.width.saturating_sub(tabs_end - r.x) > rw + tw + 16;
+    let show_toggles = r.width.saturating_sub(tabs_end - r.x) > rw + tw + 20;
     let reserve = rw + 2 + if show_toggles { tw } else { 0 };
     let mut tx = tabs_end;
-    let end = r.right().saturating_sub(reserve + 1);
+    let end = r.right().saturating_sub(reserve + 5);
     if app.repos.len() > 1 {
         if let Some(name) = app.repos.iter().find(|x| x.id == ed.repo).map(|x| x.name.clone()) {
             tx += put(buf, tx, r.y, end.saturating_sub(tx), &format!(" {name} ·"), fg(th.dim));
@@ -1376,7 +1507,7 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
     put_trunc(buf, tx, r.y, end.saturating_sub(tx), &format!("{} · {versions} ", ed.lang()), fg(th.dim));
     let mut toggle_rects = vec![];
     if show_toggles {
-        let mut bx = r.right().saturating_sub(reserve);
+        let mut bx = r.right().saturating_sub(reserve + 4);
         for (label, hit) in toggles {
             let w = label.width() as u16 + 2;
             toggle_rects.push((Rect { x: bx, y: r.y, width: w, height: 1 }, label, hit));
@@ -1384,7 +1515,7 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
         }
     }
     if r.width > rw + 20 {
-        put(buf, r.right().saturating_sub(rw + 1), r.y, rw, &right, fg(th.dim));
+        put(buf, r.right().saturating_sub(rw + 5), r.y, rw, &right, fg(th.dim));
     }
     if inner.height == 0 || inner.width < 10 {
         return None;
@@ -1560,8 +1691,8 @@ fn draw_output(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
         ("Clear".into(), OutBtn::Clear),
     ];
     let total: u16 = btns.iter().map(|(l, _)| l.width() as u16 + 3).sum();
-    if r.right() > tabs_end + total + 2 {
-        let mut bx = r.right() - total - 1;
+    if r.right() > tabs_end + total + 6 {
+        let mut bx = r.right() - total - 5;
         for (l, b) in btns {
             bx += button(app, buf, bx, y, r.right().saturating_sub(bx + 1), &l, Hit::Out(b), th) + 1;
         }
@@ -1629,6 +1760,369 @@ fn draw_output(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
 }
 
 // ---------------------------------------------------------------------------
+// Explorer, Search, Terminal
+// ---------------------------------------------------------------------------
+
+/// Keep row `sel` on screen in a list of height `h`.
+fn follow(sel: usize, scroll: usize, h: usize, total: usize) -> usize {
+    let mut s = scroll.min(total.saturating_sub(h));
+    if h > 0 {
+        if sel < s {
+            s = sel;
+        } else if sel >= s + h {
+            s = sel + 1 - h;
+        }
+    }
+    s
+}
+
+fn draw_explorer(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option<(u16, u16)> {
+    let title = app.repo().map(|rp| format!("· {}", rp.name)).unwrap_or_default();
+    let count = if app.explorer.files.is_empty() { String::new() } else { format!("{}", app.explorer.files.len()) };
+    let inner = pane_box(app, buf, r, &title, &count, th);
+    if inner.height == 0 || inner.width < 6 {
+        return None;
+    }
+    app.ensure_explorer();
+    let focused = app.focus == Pane::Explorer;
+    let list = Rect { x: inner.x, width: inner.width.saturating_sub(1), ..inner };
+    let e = &app.explorer;
+    if e.rows.is_empty() {
+        let msg = match (&e.error, e.loading) {
+            (Some(err), _) => err.clone(),
+            (None, true) => "Loading…".into(),
+            _ => "No files.".into(),
+        };
+        put_trunc(buf, list.x + 1, list.y, list.width.saturating_sub(1), &msg, fg(if e.error.is_some() { th.red } else { th.faint }));
+        return None;
+    }
+    // Status letter per file, and the folders holding changes.
+    let st = app.repo().and_then(|rp| rp.status.clone());
+    let mut codes: std::collections::HashMap<String, char> = Default::default();
+    let mut changed_dirs: std::collections::HashSet<String> = Default::default();
+    if let Some(st) = &st {
+        for f in st.staged.iter().chain(&st.unstaged) {
+            codes.insert(f.path.clone(), f.code);
+        }
+        for f in &st.conflicts {
+            codes.insert(f.path.clone(), '!');
+        }
+        for p in codes.keys() {
+            let mut end = 0;
+            while let Some(i) = p[end..].find('/') {
+                end += i;
+                changed_dirs.insert(p[..end].to_string());
+                end += 1;
+            }
+        }
+    }
+    let h = list.height as usize;
+    let total = e.rows.len();
+    let scroll = follow(e.sel, e.scroll, h, total);
+    app.explorer.scroll = scroll;
+    let e = &app.explorer;
+    let sel = e.sel;
+    let mut hits = vec![];
+    for (vi, ri) in (scroll..total).enumerate().take(h) {
+        let yy = list.y + vi as u16;
+        let rr = row(list, yy);
+        if ri == sel && focused {
+            bg(buf, rr, th.sel_bg);
+        } else if ri == sel {
+            bg(buf, rr, th.sel_dim);
+        } else if hovered(app, rr) {
+            bg(buf, rr, th.hover);
+        }
+        hits.push((rr, Hit::ExpRow(ri)));
+        match &e.rows[ri] {
+            crate::tree::FRow::Dir { path, label, depth } => {
+                let x = rr.x + 1 + depth * 2;
+                let open = e.open.contains(path);
+                let end = put_folder(buf, x, yy, rr.right().saturating_sub(x + 2), label, !open, th);
+                if changed_dirs.contains(path) && end + 2 < rr.right() {
+                    put(buf, rr.right() - 2, yy, 1, "●", fg(th.dim));
+                }
+            }
+            crate::tree::FRow::File { idx, depth } => {
+                let path = &e.files[*idx];
+                let x = rr.x + 3 + depth * 2;
+                let code = codes.get(path).copied();
+                let name_st = match code {
+                    Some(c) => fg(theme::status_color(c)),
+                    None => fg(th.fg),
+                };
+                put_file(buf, x, yy, rr.right().saturating_sub(x + 3), path, false, name_st, th);
+                if let Some(c) = code {
+                    put(buf, rr.right() - 2, yy, 1, &c.to_string(), bold(theme::status_color(c)));
+                }
+            }
+        }
+    }
+    app.hits.extend(hits);
+    scrollbar(buf, inner, total, scroll, th);
+    None
+}
+
+/// A one-line input with a placeholder. Returns the cursor when `focused`.
+fn input_line(buf: &mut Buffer, r: Rect, edit: &crate::widgets::TextEdit, placeholder: &str, focused: bool, th: &Theme) -> Option<(u16, u16)> {
+    fill(buf, r, Style::new().bg(th.input_bg).fg(th.fg));
+    if focused {
+        put(buf, r.x, r.y, 1, "▏", fg(th.accent));
+    }
+    let txt = edit.text();
+    if txt.is_empty() {
+        put_trunc(buf, r.x + 1, r.y, r.width.saturating_sub(1), placeholder, fg(th.faint));
+        return focused.then_some((r.x + 1, r.y));
+    }
+    let cx = edit.cursor_x() as u16;
+    let hs = (cx + 2).saturating_sub(r.width.saturating_sub(1));
+    put(buf, r.x + 1, r.y, r.width.saturating_sub(1), &skip_cols(&txt, hs as usize), fg(th.fg));
+    focused.then_some((r.x + 1 + cx - hs, r.y))
+}
+
+fn draw_search(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option<(u16, u16)> {
+    use crate::explore::{SField, SRow};
+    let inner = pane_box(app, buf, r, "", "", th);
+    if inner.height < 3 || inner.width < 16 {
+        return None;
+    }
+    let focused = app.focus == Pane::Search;
+    let mut cursor = None;
+    let w = inner.width.saturating_sub(1);
+    // Query field with the option toggles inside, like VSCode.
+    let opts = [("Aa", app.search.case, "Match Case (Alt+C)"), ("ab", app.search.word, "Whole Word (Alt+W)"), (".*", app.search.regex, "Regular Expression (Alt+R)")];
+    let ow = opts.len() as u16 * 3;
+    let qr = Rect { x: inner.x + 1, y: inner.y, width: w.saturating_sub(1 + ow), height: 1 };
+    let foc_q = focused && app.search.field == Some(SField::Query);
+    cursor = cursor.or(input_line(buf, qr, &app.search.query, "Search", foc_q, th));
+    app.hits.push((qr, Hit::SearchField(SField::Query)));
+    let mut ox = qr.right();
+    for (i, (label, on, _)) in opts.iter().enumerate() {
+        let orr = Rect { x: ox, y: inner.y, width: 3, height: 1 };
+        let st = if *on {
+            Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD)
+        } else if hovered(app, orr) {
+            Style::new().fg(th.fg).bg(th.hover)
+        } else {
+            Style::new().fg(th.dim).bg(th.input_bg)
+        };
+        put(buf, ox, inner.y, 3, &format!("{label} "), st);
+        app.hits.push((orr, Hit::SearchOpt(i as u8)));
+        ox += 3;
+    }
+    let ir = Rect { x: inner.x + 1, y: inner.y + 1, width: w.saturating_sub(1), height: 1 };
+    let foc_i = focused && app.search.field == Some(SField::Include);
+    cursor = cursor.or(input_line(buf, ir, &app.search.include, "files to include: *.rs, src/**, !*.md", foc_i, th));
+    app.hits.push((ir, Hit::SearchField(SField::Include)));
+    // Summary line, with the scope toggle.
+    let sy = inner.y + 2;
+    let s = &app.search;
+    let (summary, sst) = if let Some(e) = &s.error {
+        (e.lines().next().unwrap_or("").to_string(), fg(th.red))
+    } else if s.running {
+        ("Searching…".into(), fg(th.dim))
+    } else if s.query.text().is_empty() {
+        (String::new(), fg(th.dim))
+    } else if s.total == 0 {
+        ("No results.".into(), fg(th.dim))
+    } else {
+        let files = s.results.len();
+        let more = if s.truncated { "+" } else { "" };
+        (format!("{}{more} result{} in {files} file{}", s.total, if s.total == 1 { "" } else { "s" }, if files == 1 { "" } else { "s" }), fg(th.dim))
+    };
+    // Right side: tree or list, collapse or expand all, all repositories.
+    let wide = w > 60;
+    let has = !s.results.is_empty();
+    let view = match (s.tree, wide) {
+        (true, true) => "≡ List",
+        (false, true) => "⊢ Tree",
+        (true, false) => "≡",
+        (false, false) => "⊢",
+    };
+    let fold = match (s.all_collapsed(), wide) {
+        (true, true) => "⊞ Expand",
+        (false, true) => "⊟ Collapse",
+        (true, false) => "⊞",
+        (false, false) => "⊟",
+    };
+    let scope = match (s.all, wide) {
+        (true, true) => "☑ All repos",
+        (false, true) => "☐ All repos",
+        (true, false) => "☑ All",
+        (false, false) => "☐ All",
+    };
+    let mut btns: Vec<(&str, Hit)> = vec![];
+    if has {
+        btns.push((view, Hit::SearchOpt(4)));
+        btns.push((fold, Hit::SearchOpt(5)));
+    }
+    btns.push((scope, Hit::SearchOpt(3)));
+    let bw: u16 = btns.iter().map(|(l, _)| l.width() as u16 + 2).sum::<u16>() + btns.len() as u16 - 1;
+    put_trunc(buf, inner.x + 1, sy, w.saturating_sub(bw + 2), &summary, sst);
+    if w > bw + 6 {
+        let mut sx = inner.x + w - bw;
+        for (l, h) in btns {
+            sx += button(app, buf, sx, sy, l.width() as u16 + 2, l, h, th) + 1;
+        }
+    }
+    // Results.
+    let list = Rect { x: inner.x, y: inner.y + 3, width: w, height: inner.height - 3 };
+    let total = app.search.rows.len();
+    let h = list.height as usize;
+    let scroll = follow(app.search.sel, app.search.scroll, h, total);
+    app.search.scroll = scroll;
+    let s = &app.search;
+    let mut hits = vec![];
+    let hl = Style::new().fg(th.fg).bg(theme::blend(th.yellow, th.bg, 0.45)).add_modifier(Modifier::BOLD);
+    for (vi, ri) in (scroll..total).enumerate().take(h) {
+        let yy = list.y + vi as u16;
+        let rr = row(list, yy);
+        let is_sel = ri == s.sel && focused && s.field.is_none();
+        if is_sel {
+            bg(buf, rr, th.sel_bg);
+        } else if ri == s.sel {
+            bg(buf, rr, th.sel_dim);
+        } else if hovered(app, rr) {
+            bg(buf, rr, th.hover);
+        }
+        hits.push((rr, Hit::SearchRow(ri)));
+        match s.rows[ri].clone() {
+            SRow::Repo(fi) => {
+                put_trunc(buf, rr.x + 1, yy, rr.width.saturating_sub(1), &s.results[fi].repo_name, bold(th.accent));
+            }
+            SRow::Dir(_, _, label, depth) => {
+                let x = rr.x + 1 + depth * 2;
+                let collapsed = matches!(s.rows.get(ri + 1), None | Some(SRow::Repo(_))) || match &s.rows[ri + 1] {
+                    SRow::Dir(.., d) | SRow::File(_, d) | SRow::Match(.., d) => *d <= depth,
+                    _ => true,
+                };
+                put_folder(buf, x, yy, rr.right().saturating_sub(x + 1), &label, collapsed, th);
+            }
+            SRow::File(fi, depth) => {
+                let f = &s.results[fi];
+                let collapsed = s.collapsed.contains(&(f.repo, f.path.clone()));
+                let x = rr.x + 1 + depth * 2;
+                put(buf, x, yy, 1, if collapsed { "›" } else { "⌄" }, fg(th.dim));
+                let n = format!("{}", f.matches.len());
+                let nw = n.width() as u16 + 2;
+                // In the tree the folders are above; in the list the folder follows the name.
+                put_file(buf, x + 2, yy, rr.right().saturating_sub(x + 3 + nw), &f.path, !s.tree, fg(th.fg), th);
+                put(buf, rr.right().saturating_sub(nw), yy, nw, &format!(" {n} "), Style::new().fg(th.fg).bg(th.sel_dim));
+            }
+            SRow::Match(fi, mi, depth) => {
+                let m = &s.results[fi].matches[mi];
+                let x0 = rr.x + 3 + depth * 2;
+                let lw = rr.right().saturating_sub(x0 + 1) as usize;
+                // Leading blanks off; start a little before the first match if it is far.
+                let lead = m.text.len() - m.text.trim_start().len();
+                let first = m.ranges.first().map(|r| r.0).unwrap_or(lead);
+                let mut start = lead;
+                if m.text[lead..first.max(lead)].width() + 8 > lw {
+                    let mut b = first.saturating_sub(12);
+                    while !m.text.is_char_boundary(b) {
+                        b -= 1;
+                    }
+                    start = b.max(lead);
+                }
+                let mut x = x0;
+                if start > lead {
+                    x += put(buf, x, yy, 1, "…", fg(th.faint));
+                }
+                let mut pos = start;
+                let end_x = rr.right().saturating_sub(1);
+                let mut pieces: Vec<(usize, usize, bool)> = vec![];
+                for &(a, b) in &m.ranges {
+                    let (a, b) = (a.max(pos), b.max(pos));
+                    if a > pos {
+                        pieces.push((pos, a, false));
+                    }
+                    if b > a {
+                        pieces.push((a, b, true));
+                    }
+                    pos = b;
+                }
+                pieces.push((pos, m.text.len(), false));
+                for (a, b, on) in pieces {
+                    if x >= end_x {
+                        break;
+                    }
+                    let t = m.text[a..b].replace('\t', " ");
+                    x += put_trunc(buf, x, yy, end_x - x, &t, if on { hl } else { fg(th.dim) });
+                }
+            }
+        }
+    }
+    app.hits.extend(hits);
+    scrollbar(buf, Rect { width: inner.width, ..list }, total, scroll, th);
+    if !focused {
+        cursor = None;
+    }
+    cursor
+}
+
+fn draw_terminal(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option<(u16, u16)> {
+    let shell = std::env::var("SHELL").ok().and_then(|s| s.rsplit('/').next().map(String::from)).unwrap_or_else(|| "sh".into());
+    let inner = pane_box(app, buf, r, &format!("· {shell}"), "", th);
+    if inner.width < 2 || inner.height < 1 {
+        return None;
+    }
+    app.ensure_terminal(inner.height, inner.width);
+    let focused = app.focus == Pane::Terminal;
+    let t = app.term.as_ref()?;
+    let scr = t.parser.screen();
+    let conv = |c: vt100::Color, dflt: Color| match c {
+        vt100::Color::Default => dflt,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    };
+    for row in 0..inner.height {
+        for col in 0..inner.width {
+            let Some(cell) = scr.cell(row, col) else { continue };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let (mut f, mut b) = (conv(cell.fgcolor(), th.fg), conv(cell.bgcolor(), th.bg));
+            if cell.inverse() {
+                std::mem::swap(&mut f, &mut b);
+            }
+            let mut st = Style::new().fg(f).bg(b);
+            if cell.bold() {
+                st = st.add_modifier(Modifier::BOLD);
+            }
+            if cell.italic() {
+                st = st.add_modifier(Modifier::ITALIC);
+            }
+            if cell.underline() {
+                st = st.add_modifier(Modifier::UNDERLINED);
+            }
+            if cell.dim() {
+                st = st.add_modifier(Modifier::DIM);
+            }
+            let text = if cell.has_contents() { cell.contents() } else { " " };
+            put(buf, inner.x + col, inner.y + row, if cell.is_wide() { 2 } else { 1 }, text, st);
+        }
+    }
+    if t.exited {
+        let msg = " The shell exited · Enter starts a new one ";
+        put(buf, inner.x, inner.bottom() - 1, inner.width, msg, Style::new().fg(th.on_accent).bg(th.accent));
+        return None;
+    }
+    if t.scrolled > 0 {
+        let msg = format!(" ↑ {} lines back · scroll down or type to return ", t.scrolled);
+        let w = (msg.width() as u16).min(inner.width);
+        put(buf, inner.right() - w, inner.y, w, &msg, Style::new().fg(th.on_accent).bg(th.accent));
+        return None;
+    }
+    if focused && !scr.hide_cursor() {
+        let (cy, cx) = scr.cursor_position();
+        if cy < inner.height && cx < inner.width {
+            return Some((inner.x + cx, inner.y + cy));
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Status bar (zellij style)
 // ---------------------------------------------------------------------------
 
@@ -1642,34 +2136,27 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let mut x = r.x;
     x += put(buf, x, r.y, r.width, mode, Style::new().fg(th.bg).bg(mc).add_modifier(Modifier::BOLD));
     x += 1;
-    // htop-style section strip: the number jumps there.
-    let cur = match app.focus {
-        Pane::Repos => 1,
-        Pane::Scm => 2,
-        Pane::Graph => 3,
-        Pane::Diff if app.bottom == Bottom::Output => 5,
-        Pane::Diff => 4,
-    };
-    if r.width > 70 {
-        let four = "Changes";
-        for (n, label) in [(1u8, "Repos"), (2, "Source"), (3, "Graph"), (4, four), (5, "Output")] {
+    // htop-style strip: every view by number; pressing it jumps there.
+    let views = crate::dock::VIEWS;
+    let per = if r.width > 145 { 9 } else { 4 };
+    if r.width > 75 {
+        // Numbers work as they are in lists; Alt+number works everywhere, even
+        // while typing, so the bar says so.
+        x += put(buf, x, r.y, 5, "Alt+", fg(th.dim));
+        for v in views {
             let sx = x;
+            let n = v.number();
             x += put(buf, x, r.y, 1, &n.to_string(), bold(th.fg));
-            let pane = match n {
-                1 => Pane::Repos,
-                2 => Pane::Scm,
-                3 => Pane::Graph,
-                _ => Pane::Diff,
-            };
-            let st = if n == cur {
+            let st = if v == app.focus {
                 Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD)
-            } else if !app.visible(pane) {
-                // Hidden: pressing the number brings it back.
-                Style::new().fg(th.faint).bg(th.sel_dim).add_modifier(Modifier::CROSSED_OUT)
+            } else if !app.dock.has(v) {
+                // Closed: pressing the number brings it back.
+                Style::new().fg(th.faint).bg(th.sel_dim)
             } else {
                 Style::new().fg(th.fg).bg(th.sel_dim)
             };
-            x += put(buf, x, r.y, 9, &format!("{label:<8}"), st);
+            let label: String = v.short().chars().take(per as usize - 1).collect();
+            x += put(buf, x, r.y, per, &format!("{label:<w$}", w = per as usize - 1), st);
             app.hits.push((Rect { x: sx, y: r.y, width: x - sx, height: 1 }, Hit::Section(n)));
         }
         x += 1;
@@ -1681,8 +2168,9 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let mut hints: Vec<(&str, &str, Option<B>)> = vec![];
     match (app.mode, app.editing) {
         (Mode::Pane, _) => hints.extend([
-            ("1-4", "Show/Hide", None),
-            ("b", if app.beside { "Changes below" } else { "Changes beside" }, Some(B::Beside)),
+            ("1-8", "Show/Hide", None),
+            ("HJKL", "Move view", None),
+            ("x", "Close", Some(B::Close)),
             ("s", "Side bar", Some(B::SideBar)),
             ("z", "Zoom", Some(B::Zoom)),
             ("hjkl", "Focus", None),
@@ -1717,10 +2205,10 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let mut update_badge = false;
     let msg = msg.or_else(|| {
         if app.update_running {
-            Some((format!("{} Updating anygit…", SPINNER[app.spinner % SPINNER.len()]), fg(th.accent)))
+            Some((format!("{} Updating revisor…", SPINNER[app.spinner % SPINNER.len()]), fg(th.accent)))
         } else {
             update_badge = true;
-            app.update.as_ref().map(|u| (format!("⬆ anygit {} available (U)", u.version), bold(th.accent)))
+            app.update.as_ref().map(|u| (format!("⬆ revisor {} available (U)", u.version), bold(th.accent)))
         }
     });
     if let Some((m, st)) = msg {
@@ -1937,10 +2425,10 @@ fn draw_dialog(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) -> Optio
 fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
     let sections: &[(&str, &[(&str, &str)])] = &[
         ("Global", &[
-            ("1-5  (Alt+1-5 anywhere)", "Jump: Repos Source Graph Changes Output"),
+            ("1-8  (Alt+1-8 anywhere)", "Jump: Repos Source Graph Editor Output Files Search Terminal"),
             ("Tab / Shift+Tab", "Cycle pane focus"),
             ("Alt+h/j/k/l, Alt+arrows", "Move focus (zellij style)"),
-            ("Ctrl+p", "Pane mode: show/hide panes, Changes beside/below"),
+            ("Ctrl+p", "Pane mode: show/hide/move views, side bar, zoom"),
             ("Ctrl+b", "Show / hide the side bar (Repos + Source)"),
             ("Ctrl+n", "Resize mode: hjkl/arrows move borders, +/- grow"),
             ("Alt+= / Alt+-", "Grow / shrink focused pane"),
@@ -1951,7 +2439,7 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("i", "Write commit message"),
             ("O", "Git OUTPUT panel (every git command, errors)"),
             ("T / I", "Color theme / file icon theme (live preview)"),
-            ("U", "Check for updates / update anygit"),
+            ("U", "Check for updates / update revisor"),
             ("v", "File lists: tree or list"),
             ("m . Menu F9, right-click", "Context menu (1-9 or first letter picks)"),
             ("q, Ctrl+c", "Quit"),
@@ -1998,11 +2486,15 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("/  n  N", "Find, next, previous"),
             ("double-click label", "Checkout branch"),
         ]),
-        ("Changes", &[("e / Enter", "Edit the file at this line"), ("j/k  { }", "Scroll / previous, next hunk")]),
+        ("Editor (4), patch view", &[("e / Enter", "Edit the file at this line"), ("j/k  { }", "Scroll / previous, next hunk")]),
         ("Output", &[("drag / double-click", "Select lines / a command and its output (copies)"), ("y, Ctrl+c", "Copy the selection"), ("m", "Menu: copy last command, copy all, background, clear")]),
-        ("Pane (Ctrl+p)", &[("1-4", "Show / hide a pane"), ("b  s", "Changes beside or below the graph / side bar"), ("z  r", "Zoom / reset layout"), ("hjkl", "Move focus")]),
+        ("Files (6)", &[("Enter / Space", "Open the file (Enter focuses it) or a folder"), ("h / l", "Close / open folder"), (".  -", "Reveal the open file / close all folders"), ("/", "Search")]),
+        ("Search (7)", &[("type", "Search as you type in every repository"), ("Alt+C / W / R / A", "Match case / whole word / regex / all repos"), ("Tab", "Files to include (*.rs, src/**, !*.md)"), ("↓ Enter, n N", "Results, open / next, previous match"), ("v  -", "Tree or list / collapse or expand all")]),
+        ("Editor tabs", &[("Ctrl+PgUp/PgDn, Alt+, Alt+.", "Previous / next file"), ("Ctrl+W, click ×", "Close the file"), ("italic tab", "Preview: the next file opened replaces it; edit it or double-click to keep it")]),
+        ("Terminal (8)", &[("keys go to the shell", "Alt+1-8 or Alt+hjkl leave it"), ("Shift+PgUp/PgDn, wheel", "Scroll back")]),
+        ("Pane (Ctrl+p)", &[("1-8  x", "Show / hide a view / close the focused one"), ("HJKL", "Move the focused view to that side"), ("s  z  r", "Side bar / zoom / reset layout"), ("hjkl", "Move focus")]),
         ("Resize (Ctrl+n)", &[("hjkl / arrows, + -", "Move borders, grow / shrink pane"), ("c  < >  0", "Graph column: pick, narrow / widen, reset")]),
-        ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll")]),
+        ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag a tab", "Move a view: onto tabs, a side, or a screen edge"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll")]),
     ];
     // Two columns when there is room: Global on the left, the rest on the right.
     let two = area.width >= 130;
@@ -2033,7 +2525,7 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
     shadow_box(buf, r, th);
     let more = lines > h.saturating_sub(2);
     let hint = if more { "j/k scroll · any other key closes" } else { "any key to close" };
-    let inner = frame_box(buf, r, "anygit — Keyboard & Mouse", hint, true, th);
+    let inner = frame_box(buf, r, "revisor — Keyboard & Mouse", hint, true, th);
     app.hits.push((r, Hit::Help));
     app.help_scroll = app.help_scroll.min(lines.saturating_sub(inner.height));
     let skip = app.help_scroll as i32;

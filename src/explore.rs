@@ -1,0 +1,493 @@
+//! State of the EXPLORER (files of the active repository) and SEARCH (text
+//! across repositories) views. Listing and searching run `git` on a thread.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use crate::widgets::TextEdit;
+use crate::tree::{self, FRow};
+
+// ---------------------------------------------------------------------------
+// Explorer
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct Explorer {
+    /// Repository the list belongs to.
+    pub repo: Option<u64>,
+    /// Hash of the status the list was made with (a change reloads it).
+    pub stamp: u64,
+    pub loading: bool,
+    pub files: Vec<String>,
+    pub rows: Vec<FRow>,
+    /// Folders shown open (all others are closed, like VSCode).
+    pub open: HashSet<String>,
+    pub sel: usize,
+    pub scroll: usize,
+    pub error: Option<String>,
+}
+
+/// Tracked and untracked files (ignored ones left out), sorted.
+pub fn list_files(root: &Path) -> Result<Vec<String>, String> {
+    let out = crate::git::git_cmd(root)
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let mut files: Vec<String> = out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+impl Explorer {
+    pub fn set_files(&mut self, files: Vec<String>) {
+        let keep = self.selected_path();
+        self.files = files;
+        self.rebuild();
+        if let Some(p) = keep {
+            self.select_path(&p);
+        }
+    }
+
+    pub fn rebuild(&mut self) {
+        // Every folder not open is collapsed.
+        let mut dirs: HashSet<String> = HashSet::new();
+        for f in &self.files {
+            let mut end = 0;
+            while let Some(i) = f[end..].find('/') {
+                end += i;
+                dirs.insert(f[..end].to_string());
+                end += 1;
+            }
+        }
+        let collapsed: HashSet<String> = dirs.into_iter().filter(|d| !self.open.contains(d)).collect();
+        let paths: Vec<&str> = self.files.iter().map(|s| s.as_str()).collect();
+        self.rows = tree::build(&paths, true, &collapsed);
+        self.sel = self.sel.min(self.rows.len().saturating_sub(1));
+    }
+
+    pub fn row_path(&self, i: usize) -> Option<(&str, bool)> {
+        match self.rows.get(i)? {
+            FRow::Dir { path, .. } => Some((path, true)),
+            FRow::File { idx, .. } => Some((&self.files[*idx], false)),
+        }
+    }
+
+    pub fn selected_path(&self) -> Option<String> {
+        self.row_path(self.sel).map(|(p, _)| p.to_string())
+    }
+
+    fn select_path(&mut self, p: &str) {
+        if let Some(i) = (0..self.rows.len()).find(|i| self.row_path(*i).is_some_and(|(q, _)| q == p)) {
+            self.sel = i;
+        }
+    }
+
+    /// Open or close a folder row; true when it was a folder.
+    pub fn toggle(&mut self, i: usize) -> bool {
+        let Some(FRow::Dir { path, .. }) = self.rows.get(i).cloned() else { return false };
+        if !self.open.remove(&path) {
+            self.open.insert(path);
+        }
+        self.sel = i;
+        self.rebuild();
+        true
+    }
+
+    /// Open every folder down to `path` and select it.
+    pub fn reveal(&mut self, path: &str) {
+        let mut end = 0;
+        while let Some(i) = path[end..].find('/') {
+            end += i;
+            self.open.insert(path[..end].to_string());
+            end += 1;
+        }
+        self.rebuild();
+        self.select_path(path);
+    }
+
+    /// The folder row that holds row `i`.
+    pub fn parent(&self, i: usize) -> Option<usize> {
+        let depth = match self.rows.get(i)? {
+            FRow::Dir { depth, .. } | FRow::File { depth, .. } => *depth,
+        };
+        (0..i).rev().find(|j| matches!(self.rows[*j], FRow::Dir { depth: d, .. } if d + 1 == depth))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match {
+    pub line: usize,
+    pub text: String,
+    /// Byte ranges of the matches in `text`.
+    pub ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileHits {
+    pub repo: u64,
+    pub repo_name: String,
+    pub path: String,
+    pub matches: Vec<Match>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SField {
+    Query,
+    Include,
+}
+
+/// A row of the results. `depth` is the indentation (folders in tree view).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SRow {
+    /// Repository header (index of its first file).
+    Repo(usize),
+    /// Folder (tree view): repository, path, label (compacted chain), depth.
+    Dir(u64, String, String, u16),
+    File(usize, u16),
+    Match(usize, usize, u16),
+}
+
+pub struct Search {
+    pub query: TextEdit,
+    pub include: TextEdit,
+    pub field: Option<SField>,
+    pub case: bool,
+    pub word: bool,
+    pub regex: bool,
+    /// Search every repository (else only the active one).
+    pub all: bool,
+    pub generation: u64,
+    pub running: bool,
+    pub results: Vec<FileHits>,
+    pub total: usize,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub collapsed: HashSet<(u64, String)>,
+    /// Collapsed folders in tree view.
+    pub dir_collapsed: HashSet<(u64, String)>,
+    /// Results as a folder tree (else a flat list of files).
+    pub tree: bool,
+    pub rows: Vec<SRow>,
+    pub sel: usize,
+    pub scroll: usize,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Search {
+            query: TextEdit::new(false),
+            include: TextEdit::new(false),
+            field: Some(SField::Query),
+            case: false,
+            word: false,
+            regex: false,
+            all: true,
+            generation: 0,
+            running: false,
+            results: vec![],
+            total: 0,
+            truncated: false,
+            error: None,
+            collapsed: HashSet::new(),
+            dir_collapsed: HashSet::new(),
+            tree: crate::theme::config_get("search_view").and_then(|v| v.as_str().map(|s| s == "tree")).unwrap_or(false),
+            rows: vec![],
+            sel: 0,
+            scroll: 0,
+        }
+    }
+}
+
+/// What to search for.
+#[derive(Clone, Debug)]
+pub struct Query {
+    pub text: String,
+    pub include: String,
+    pub case: bool,
+    pub word: bool,
+    pub regex: bool,
+}
+
+pub const MAX_MATCHES: usize = 5000;
+
+impl Search {
+    pub fn query(&self) -> Query {
+        Query { text: self.query.text(), include: self.include.text(), case: self.case, word: self.word, regex: self.regex }
+    }
+
+    pub fn rebuild(&mut self) {
+        self.rows.clear();
+        let multi = self.results.iter().map(|f| f.repo).collect::<HashSet<_>>().len() > 1;
+        // Results come sorted by repository: one chunk per repository.
+        let mut s = 0;
+        while s < self.results.len() {
+            let repo = self.results[s].repo;
+            let e = (s..self.results.len()).find(|i| self.results[*i].repo != repo).unwrap_or(self.results.len());
+            if multi {
+                self.rows.push(SRow::Repo(s));
+            }
+            if self.tree {
+                let paths: Vec<&str> = self.results[s..e].iter().map(|f| f.path.as_str()).collect();
+                let collapsed: HashSet<String> = self.dir_collapsed.iter().filter(|(r, _)| *r == repo).map(|(_, p)| p.clone()).collect();
+                for row in tree::build(&paths, true, &collapsed) {
+                    match row {
+                        FRow::Dir { path, label, depth } => self.rows.push(SRow::Dir(repo, path, label, depth)),
+                        FRow::File { idx, depth } => self.push_file(s + idx, depth),
+                    }
+                }
+            } else {
+                for fi in s..e {
+                    self.push_file(fi, 0);
+                }
+            }
+            s = e;
+        }
+        self.sel = self.sel.min(self.rows.len().saturating_sub(1));
+    }
+
+    fn push_file(&mut self, fi: usize, depth: u16) {
+        let f = &self.results[fi];
+        self.rows.push(SRow::File(fi, depth));
+        if !self.collapsed.contains(&(f.repo, f.path.clone())) {
+            self.rows.extend((0..f.matches.len()).map(|mi| SRow::Match(fi, mi, depth + 1)));
+        }
+    }
+
+    /// Everything folded to the top level (files, and folders in tree view).
+    pub fn all_collapsed(&self) -> bool {
+        !self.results.is_empty() && self.rows.iter().all(|r| !matches!(r, SRow::Match(..)))
+    }
+
+    /// Fold every file (and folder) away, or unfold all when already folded.
+    pub fn collapse_all(&mut self) {
+        if self.all_collapsed() {
+            self.collapsed.clear();
+            self.dir_collapsed.clear();
+        } else {
+            self.collapsed = self.results.iter().map(|f| (f.repo, f.path.clone())).collect();
+            if self.tree {
+                // The top folders of each repository.
+                for f in &self.results {
+                    if let Some((top, _)) = f.path.split_once('/') {
+                        self.dir_collapsed.insert((f.repo, top.to_string()));
+                    }
+                }
+            }
+        }
+        self.sel = 0;
+        self.scroll = 0;
+        self.rebuild();
+    }
+
+    pub fn toggle_dir(&mut self, repo: u64, path: &str) {
+        let key = (repo, path.to_string());
+        if !self.dir_collapsed.remove(&key) {
+            self.dir_collapsed.insert(key);
+        }
+        let sel = self.rows.get(self.sel).cloned();
+        self.rebuild();
+        if let Some(i) = sel.and_then(|r| self.rows.iter().position(|x| *x == r)) {
+            self.sel = i;
+        }
+    }
+
+    pub fn toggle_tree(&mut self) {
+        self.tree = !self.tree;
+        crate::theme::config_set("search_view", toml::Value::String(if self.tree { "tree" } else { "list" }.into()));
+        self.sel = 0;
+        self.scroll = 0;
+        self.rebuild();
+    }
+
+    pub fn set_results(&mut self, mut files: Vec<FileHits>, truncated: bool) {
+        files.sort_by(|a, b| (&a.repo_name, &a.path).cmp(&(&b.repo_name, &b.path)));
+        self.total = files.iter().map(|f| f.matches.len()).sum();
+        self.results = files;
+        self.truncated = truncated;
+        self.sel = 0;
+        self.scroll = 0;
+        self.rebuild();
+    }
+
+    pub fn toggle_file(&mut self, fi: usize) {
+        let Some(f) = self.results.get(fi) else { return };
+        let key = (f.repo, f.path.clone());
+        if !self.collapsed.remove(&key) {
+            self.collapsed.insert(key);
+        }
+        self.rebuild();
+        if let Some(i) = self.rows.iter().position(|r| matches!(r, SRow::File(f, _) if *f == fi)) {
+            self.sel = i;
+        }
+    }
+}
+
+/// Turn a comma separated list of globs ("*.rs, src/**") into git pathspecs.
+fn pathspecs(include: &str) -> Vec<String> {
+    include
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|g| {
+            let (neg, g) = match g.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, g),
+            };
+            let g = g.trim_start_matches("./");
+            let glob = if g.contains('/') { g.to_string() } else { format!("**/{g}") };
+            if neg { format!(":(glob,exclude){glob}") } else { format!(":(glob){glob}") }
+        })
+        .collect()
+}
+
+/// Search one repository with `git grep`. Returns the hits and whether the
+/// output was cut at `limit` matches.
+pub fn grep(root: &Path, repo: u64, repo_name: &str, q: &Query, limit: usize) -> Result<(Vec<FileHits>, bool), String> {
+    let mut cmd = crate::git::git_cmd(root);
+    // Only the matches are colored, so their positions can be read back.
+    for k in ["filename", "linenumber", "separator", "column", "function", "selected", "context"] {
+        cmd.arg("-c").arg(format!("color.grep.{k}="));
+    }
+    cmd.args(["grep", "--color=always", "-n", "-I", "-z", "--untracked", "--no-recurse-submodules"]);
+    if !q.case {
+        cmd.arg("-i");
+    }
+    if q.word {
+        cmd.arg("-w");
+    }
+    cmd.arg(if q.regex { "-E" } else { "-F" });
+    cmd.arg("-e").arg(&q.text);
+    let specs = pathspecs(&q.include);
+    if !specs.is_empty() {
+        cmd.arg("--");
+        cmd.args(&specs);
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    // 1: nothing found.
+    if !out.status.success() && out.status.code() != Some(1) {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { "git grep failed".into() } else { err });
+    }
+    Ok(parse_grep(&out.stdout, repo, repo_name, limit))
+}
+
+pub fn parse_grep(out: &[u8], repo: u64, repo_name: &str, limit: usize) -> (Vec<FileHits>, bool) {
+    let mut files: Vec<FileHits> = vec![];
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut n = 0;
+    for line in out.split(|b| *b == b'\n') {
+        let mut parts = line.splitn(3, |b| *b == 0);
+        let (Some(path), Some(no), Some(text)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        if n >= limit {
+            return (files, true);
+        }
+        let path = String::from_utf8_lossy(path).into_owned();
+        let Ok(no) = String::from_utf8_lossy(no).parse::<usize>() else { continue };
+        let (text, ranges) = strip_matches(&String::from_utf8_lossy(text));
+        let fi = *index.entry(path.clone()).or_insert_with(|| {
+            files.push(FileHits { repo, repo_name: repo_name.to_string(), path, matches: vec![] });
+            files.len() - 1
+        });
+        files[fi].matches.push(Match { line: no, text, ranges });
+        n += 1;
+    }
+    (files, false)
+}
+
+/// Remove SGR escapes; the colored parts are the matches.
+fn strip_matches(s: &str) -> (String, Vec<(usize, usize)>) {
+    let mut text = String::with_capacity(s.len());
+    let mut ranges = vec![];
+    let mut start: Option<usize> = None;
+    let mut rest = s;
+    while let Some(i) = rest.find("\x1b[") {
+        text.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let Some(end) = after.find('m') else {
+            rest = after;
+            break;
+        };
+        let params = &after[..end];
+        if params.is_empty() || params == "0" {
+            if let Some(st) = start.take() {
+                if text.len() > st {
+                    ranges.push((st, text.len()));
+                }
+            }
+        } else if start.is_none() {
+            start = Some(text.len());
+        }
+        rest = &after[end + 1..];
+    }
+    text.push_str(rest);
+    if let Some(st) = start {
+        ranges.push((st, text.len()));
+    }
+    (text, ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grep_output() {
+        let out = b"src/a.rs\x001\x00\x1b[1;31muse\x1b[m x::{\x1b[1;31mUse\x1b[mr};\nREADME.md\x0012\x00no \x1b[1;31muse\x1b[m\nsrc/a.rs\x009\x00\x1b[1;31muse\x1b[m\n";
+        let (f, cut) = parse_grep(out, 1, "api", 100);
+        assert!(!cut);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].path, "src/a.rs");
+        assert_eq!(f[0].matches[0], Match { line: 1, text: "use x::{User};".into(), ranges: vec![(0, 3), (8, 11)] });
+        assert_eq!(f[0].matches[1].line, 9);
+        assert_eq!(f[1].matches[0].ranges, vec![(3, 6)]);
+        let (_, cut) = parse_grep(out, 1, "api", 2);
+        assert!(cut);
+    }
+
+    #[test]
+    fn search_tree_and_collapse_all() {
+        let m = |l| Match { line: l, text: "x".into(), ranges: vec![(0, 1)] };
+        let f = |p: &str| FileHits { repo: 1, repo_name: "api".into(), path: p.into(), matches: vec![m(1), m(2)] };
+        let mut s = Search { tree: false, ..Default::default() };
+        s.set_results(vec![f("src/a.rs"), f("src/ui/b.rs"), f("README.md")], false);
+        // List: 3 files, 2 matches each.
+        assert_eq!(s.rows.len(), 9);
+        s.tree = true;
+        s.rebuild();
+        // Tree: README.md, src/, a.rs, ui/, b.rs (+ matches).
+        let dirs: Vec<_> = s.rows.iter().filter_map(|r| if let SRow::Dir(_, p, _, d) = r { Some((p.as_str(), *d)) } else { None }).collect();
+        assert_eq!(dirs, vec![("src", 0), ("src/ui", 1)]);
+        // Sorted by path: README.md, src/a.rs, src/ui/b.rs (depth 2, its matches 3).
+        assert!(s.rows.contains(&SRow::Match(2, 0, 3)));
+        s.collapse_all();
+        assert!(s.all_collapsed());
+        assert_eq!(s.rows.len(), 2, "{:?}", s.rows);
+        s.collapse_all();
+        assert_eq!(s.rows.len(), 11);
+    }
+
+    #[test]
+    fn include_globs() {
+        assert_eq!(pathspecs("*.rs, src/**, !*.md"), vec![":(glob)**/*.rs", ":(glob)src/**", ":(glob,exclude)**/*.md"]);
+    }
+
+    #[test]
+    fn explorer_tree() {
+        let mut e = Explorer::default();
+        e.set_files(vec!["README.md".into(), "src/main.rs".into(), "src/ui/a.rs".into()]);
+        assert_eq!(e.rows.len(), 2);
+        assert!(e.toggle(0));
+        assert_eq!(e.rows.len(), 4);
+        e.reveal("src/ui/a.rs");
+        assert_eq!(e.selected_path().as_deref(), Some("src/ui/a.rs"));
+        assert_eq!(e.parent(e.sel), Some(1));
+    }
+}

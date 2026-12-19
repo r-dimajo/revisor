@@ -3,7 +3,7 @@
 //! A theme is a small TOML table of colors. Only `bg`, `fg` and `accent` are
 //! required: everything else is derived (blended) when missing. Built-in
 //! themes use the same format as user themes, which live in
-//! `~/.config/anygit/themes/<name>.toml`.
+//! `~/.config/revisor/themes/<name>.toml`.
 //!
 //! Colors accept `#rrggbb`, ANSI names (`red`, `lightblue`, `darkgray`, ...),
 //! 256-color indexes (`236`) and `reset` (the terminal default).
@@ -124,7 +124,13 @@ pub fn bold(c: Color) -> Style {
 
 pub fn config_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
-    base.join("anygit")
+    let dir = base.join("revisor");
+    // revisor used to be called anygit: carry its settings and themes over once.
+    let old = base.join("anygit");
+    if !dir.exists() && old.is_dir() {
+        let _ = std::fs::rename(&old, &dir);
+    }
+    dir
 }
 
 pub fn themes_dir() -> PathBuf {
@@ -175,7 +181,7 @@ pub fn install(file: &Path) -> Result<String, String> {
 /// Dump a theme (built-in or user) as an editable TOML file.
 pub fn export(name: &str) -> Option<String> {
     if let Some((_, src)) = BUILTIN.iter().find(|(n, _)| *n == name) {
-        return Some(format!("# anygit theme (based on '{name}')\n# Only bg, fg and accent are required; other keys are derived when missing.\n{}\n", src.trim()));
+        return Some(format!("# revisor theme (based on '{name}')\n# Only bg, fg and accent are required; other keys are derived when missing.\n{}\n", src.trim()));
     }
     std::fs::read_to_string(themes_dir().join(format!("{name}.toml"))).ok()
 }

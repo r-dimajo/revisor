@@ -301,11 +301,11 @@ mod tests {
         assert_eq!(r, vec!["●─╮", "│ ●", "● │", "●─╯"]);
     }
 
-    /// ANYGIT_BENCH_REPO=/path cargo test --release bench -- --ignored --nocapture
+    /// REVISOR_BENCH_REPO=/path cargo test --release bench -- --ignored --nocapture
     #[test]
     #[ignore]
     fn bench_layout() {
-        let Ok(p) = std::env::var("ANYGIT_BENCH_REPO") else { return };
+        let Ok(p) = std::env::var("REVISOR_BENCH_REPO") else { return };
         let t = std::time::Instant::now();
         let log = crate::git::load_log(std::path::Path::new(&p), &crate::git::LogOptions { max: 1_000_000, show_remotes: true, branch_filter: None }).unwrap();
         let t1 = t.elapsed();
