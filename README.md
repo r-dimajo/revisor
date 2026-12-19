@@ -13,7 +13,7 @@ curl -fsSL https://raw.githubusercontent.com/r-dimajo/revisor/main/install.sh | 
 
 Linux (including WSL) and macOS, x86_64 and arm64. Installs one static binary
 (~4 MB) to `~/.local/bin`; options: `sh -s -- --dir /usr/local/bin`,
-`--version v0.1.1`. Needs `git` in `PATH`. Or build it: `cargo install --locked --git
+`--version v0.1.0`. Needs `git` in `PATH`. Or build it: `cargo install --locked --git
 https://github.com/r-dimajo/revisor`.
 
 ## Reviewing
