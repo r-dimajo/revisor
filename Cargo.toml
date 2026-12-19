@@ -1,8 +1,9 @@
 [package]
 name = "revisor"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -18,9 +19,10 @@ unicode-width = "0.2.3"
 vt100 = "0.18.1"
 
 [features]
-default = []
+default = ["syntect"]
 # Precise highlighting with the grammars bat ships (~200 languages). Adds a few
-# MB to the binary and ~15 MB of memory; the default built-in highlighter does not.
+# MB to the binary and ~15 MB of memory. `--no-default-features` builds the lite
+# version instead: a built-in highlighter for ~35 languages, for small machines.
 syntect = ["dep:syntect", "dep:two-face"]
 
 [profile.release]

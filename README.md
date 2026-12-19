@@ -12,8 +12,8 @@ curl -fsSL https://raw.githubusercontent.com/r-dimajo/revisor/main/install.sh | 
 ```
 
 Linux (including WSL) and macOS, x86_64 and arm64. Installs one static binary
-(~1.8 MB) to `~/.local/bin`; options: `sh -s -- --dir /usr/local/bin`,
-`--version v0.1.0`. Needs `git` in `PATH`. Or build it: `cargo install --locked --git
+(~4 MB) to `~/.local/bin`; options: `sh -s -- --dir /usr/local/bin`,
+`--version v0.1.1`. Needs `git` in `PATH`. Or build it: `cargo install --locked --git
 https://github.com/r-dimajo/revisor`.
 
 ## Reviewing
@@ -78,17 +78,23 @@ live in `~/.config/revisor/config.toml` (`theme`, `icons`, `editor`, `check_upda
 revisor checks GitHub for a new release once a day; `U` installs it in place.
 `check_updates = false` or `REVISOR_NO_UPDATE_CHECK=1` turns that off.
 
-## Small by design
+## Builds
 
-The default build uses a built-in highlighter for about 35 languages and runs in a few
-MB of memory, so it fits small machines and containers. For TextMate-grade highlighting
-of every language, build with `--features syntect` (about 5 MB).
+The default build highlights about 200 languages with the grammars `bat` uses (~4 MB).
+For small machines and containers there is a lite build: a built-in highlighter for
+about 35 languages, ~1.8 MB, a few MB of memory.
 
 ```sh
-cargo build --release                      # lite (default)
-cargo build --release --features syntect   # full highlighting
-scripts/demo-workspace.sh /tmp/demo        # a workspace to try it on
+cargo build --release                         # full (default)
+cargo build --release --no-default-features   # lite
+scripts/demo-workspace.sh /tmp/demo           # a workspace to try it on
 ```
 
 revisor calls the `git` CLI, so hooks, credential helpers, signing and the rest of your
 git config behave exactly as in your shell.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option. Third-party notices are in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

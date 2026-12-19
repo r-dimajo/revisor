@@ -71,7 +71,7 @@ jobs:
           name="revisor-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp "target/${{ matrix.target }}/release/revisor" "dist/$name/"
-          for f in LICENSE LICENSE-MIT LICENSE-APACHE README.md; do
+          for f in LICENSE LICENSE-MIT LICENSE-APACHE README.md THIRD-PARTY-NOTICES.md; do
             if [ -f "$f" ]; then cp "$f" "dist/$name/"; fi
           done
           cd dist
