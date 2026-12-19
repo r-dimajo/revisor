@@ -136,6 +136,10 @@ pub struct Editor {
     pub marks: Vec<Option<Mark>>,
     /// Lines with base lines deleted just above them (`lines.len()` = at the end).
     pub deleted_above: Vec<usize>,
+    /// Lines whose deleted base lines stay hidden while editing (see `fresh`).
+    pub deleted_hidden: Vec<usize>,
+    /// Base ranges of the changes as they were when the buffer was last saved.
+    settled: Vec<(usize, usize)>,
     pub vrows: Vec<VRow>,
     /// Index in `vrows` of each buffer line.
     pub line_vrow: Vec<usize>,
@@ -317,6 +321,8 @@ impl Editor {
             hunks: vec![],
             marks: vec![],
             deleted_above: vec![],
+            deleted_hidden: vec![],
+            settled: vec![],
             vrows: vec![],
             line_vrow: vec![],
             diff_dirty: true,
@@ -428,6 +434,8 @@ impl Editor {
         self.mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
         self.saved_seq = self.edit_seq;
         self.disk_changed = false;
+        // Changes made while typing now show their deleted lines.
+        self.diff_dirty = true;
         Ok(())
     }
 
@@ -529,14 +537,21 @@ impl Editor {
                 self.hunks.push(h);
             }
         }
+        if !self.modified() {
+            self.settled = self.hunks.iter().map(|h| (h.old_start, h.old_len)).collect();
+        }
         self.marks = vec![None; n];
         self.deleted_above.clear();
+        self.deleted_hidden.clear();
         for h in &self.hunks {
             let m = if h.old_len == 0 { Mark::Added } else { Mark::Modified };
             let end = (h.new_start + h.new_len).min(n);
             self.marks[h.new_start.min(end)..end].fill(Some(m));
             if h.old_len > 0 {
                 self.deleted_above.push(h.new_start);
+                if self.fresh(h) {
+                    self.deleted_hidden.push(h.new_start);
+                }
             }
         }
         let show = self.visible_lines();
@@ -548,7 +563,7 @@ impl Editor {
             if self.inline {
                 while hi < self.hunks.len() && self.hunks[hi].new_start <= i {
                     let h = self.hunks[hi];
-                    if h.new_start == i {
+                    if h.new_start == i && !self.fresh(&h) {  
                         self.vrows.extend((h.old_start..h.old_start + h.old_len).map(VRow::Deleted));
                     }
                     hi += 1;
@@ -568,6 +583,13 @@ impl Editor {
                 i += len;
             }
         }
+    }
+
+    /// A change made since the last save. Its deleted lines are not inserted
+    /// while typing, so the text does not jump; the gutter marks it and they
+    /// appear on save.
+    pub fn fresh(&self, h: &Hunk) -> bool {
+        self.modified() && !self.settled.contains(&(h.old_start, h.old_len))
     }
 
     fn is_empty_file(&self) -> bool {
@@ -1346,6 +1368,31 @@ pub fn external_args(cmd: &str, file: &str, line: usize, col: usize) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_does_not_insert_deleted_rows() {
+        // Line 2 is already changed; line 4 is not.
+        let mut e = ed("a\nB\nc\nd\n", "a\nb\nc\nd\n");
+        assert!(e.vrows.contains(&VRow::Deleted(1)));
+        // Typing inside the existing change keeps its deleted row.
+        e.goto_line(1);
+        e.type_char('x');
+        e.refresh_diff();
+        assert!(e.vrows.contains(&VRow::Deleted(1)));
+        // Typing on an unchanged line: marked in the gutter, no row pops in above.
+        e.goto_line(3);
+        e.type_char('y');
+        e.refresh_diff();
+        assert!(!e.vrows.contains(&VRow::Deleted(3)));
+        assert_eq!(e.deleted_hidden, vec![3]);
+        assert_eq!(e.marks[3], Some(Mark::Modified));
+        // Saved: the deleted line shows.
+        e.saved_seq = e.edit_seq;
+        e.diff_dirty = true;
+        e.refresh_diff();
+        assert!(e.vrows.contains(&VRow::Deleted(3)));
+        assert!(e.deleted_hidden.is_empty());
+    }
 
     fn ed(text: &str, base: &str) -> Editor {
         let (lines, crlf, final_newline) = split_text(text);

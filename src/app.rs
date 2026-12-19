@@ -42,6 +42,24 @@ pub const COL_NAMES: [&str; 4] = ["Graph", "Date", "Author", "Commit"];
 pub enum Mode {
     Normal,
     Resize,
+    /// zellij-like pane mode (Ctrl+p): show/hide panes, move CHANGES, zoom.
+    Pane,
+}
+
+/// Clickable entries of the bottom bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarAct {
+    PaneMode,
+    ResizeMode,
+    Menu,
+    Help,
+    Quit,
+    Save,
+    Done,
+    Beside,
+    SideBar,
+    Zoom,
+    ResetLayout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +127,31 @@ pub struct OutputView {
     /// Failed user commands not seen yet (badge on the OUTPUT tab).
     pub unseen_errors: usize,
     pub seen_seq: u64,
+    /// Selected lines (anchor, cursor), indices into `lines`.
+    pub sel: Option<(usize, usize)>,
+    /// The mouse is selecting lines.
+    pub dragging: bool,
+}
+
+impl OutLine {
+    /// The line as plain text, for copying.
+    pub fn plain(&self) -> String {
+        match self.kind {
+            OutKind::Ok | OutKind::Failed | OutKind::Background => {
+                let icon = match self.kind {
+                    OutKind::Ok => "✓",
+                    OutKind::Failed => "✗",
+                    _ => "·",
+                };
+                format!("{} {icon} [{}] {}  ({})", self.time, self.repo, self.text, self.meta)
+            }
+            _ => format!("    {}", self.text),
+        }
+    }
+
+    pub fn is_command(&self) -> bool {
+        matches!(self.kind, OutKind::Ok | OutKind::Failed | OutKind::Background)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +212,12 @@ pub enum Hit {
     EditorHunk(HunkAct),
     /// "Update available" badge in the status bar.
     Update,
+    /// A key hint in the bottom bar.
+    Bar(BarAct),
+    /// Text of the OUTPUT panel (select lines with the mouse).
+    OutputBody,
+    /// The "×" of a pane title: hide that pane.
+    HidePane(u8),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,6 +377,8 @@ impl Repo {
 #[derive(Default, Clone, Copy)]
 pub struct Areas {
     pub main: Rect,
+    /// Column holding the graph and the changes (for dragging their border).
+    pub right: Rect,
     pub repos: Rect,
     pub scm: Rect,
     pub graph: Rect,
@@ -343,6 +394,8 @@ pub struct Areas {
     pub gcols: [(u16, u16); 5],
     /// Editor text area (right of the gutter).
     pub editor_text: Rect,
+    /// Text area of the OUTPUT panel.
+    pub out_body: Rect,
 }
 
 pub struct DiffView {
@@ -397,6 +450,14 @@ pub struct App {
     pub mode: Mode,
     pub editing: Editing,
     pub side: f32,
+    /// Panes switched off (indexed like `PANES`).
+    pub hidden: [bool; 4],
+    /// First line shown in the help popup.
+    pub help_scroll: u16,
+    /// CHANGES to the right of the graph instead of below it.
+    pub beside: bool,
+    /// Share of the right column's width that CHANGES gets when beside the graph.
+    pub diff_w: f32,
     pub repos_h: f32,
     pub diff_h: f32,
     pub maximized: Option<Pane>,
@@ -487,6 +548,10 @@ impl App {
             mode: Mode::Normal,
             editing: Editing::None,
             side: 0.28,
+            hidden: [false; 4],
+            help_scroll: 0,
+            beside: false,
+            diff_w: 0.5,
             repos_h: 0.30,
             diff_h: 0.38,
             maximized: None,
@@ -526,6 +591,7 @@ impl App {
             update_running: false,
             restart: false,
         };
+        app.load_layout();
         for p in paths {
             app.add_repo(p);
         }
@@ -2163,7 +2229,17 @@ impl App {
             return self.menu_key(k);
         }
         if self.help {
-            self.help = false;
+            // Scroll keys move the help, anything else closes it.
+            let page = self.areas.main.height.saturating_sub(4) as i32;
+            match k.code {
+                KeyCode::Char('j') | KeyCode::Down => self.help_scroll += 1,
+                KeyCode::Char('k') | KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::PageDown | KeyCode::Char(' ') => self.help_scroll += page as u16,
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(page as u16),
+                KeyCode::Home | KeyCode::Char('g') => self.help_scroll = 0,
+                KeyCode::End | KeyCode::Char('G') => self.help_scroll = u16::MAX,
+                _ => self.help = false,
+            }
             return;
         }
         if self.editor_focused() && self.mode == Mode::Normal && !self.editor_global_key(&k) {
@@ -2174,10 +2250,20 @@ impl App {
                 self.editing = Editing::None;
                 return;
             }
+            if self.focus == Pane::Diff && self.bottom == Bottom::Output && self.out.sel.is_some() {
+                return self.copy_output(None);
+            }
             return self.quit();
         }
         if self.mode == Mode::Resize {
             return self.resize_key(k);
+        }
+        if self.mode == Mode::Pane {
+            return self.pane_key(k);
+        }
+        if ctrl && k.code == KeyCode::Char('p') {
+            self.mode = Mode::Pane;
+            return;
         }
         if let KeyCode::F(n) = k.code {
             if self.fkey(n) {
@@ -2211,6 +2297,9 @@ impl App {
                 _ => {}
             }
         }
+        if ctrl && k.code == KeyCode::Char('b') {
+            return self.toggle_sidebar();
+        }
         if ctrl && k.code == KeyCode::Char('n') {
             self.mode = Mode::Resize;
             self.editing = Editing::None;
@@ -2225,9 +2314,9 @@ impl App {
 
         match k.code {
             KeyCode::Char('q') => self.quit(),
-            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('?') => self.open_help(),
             KeyCode::Char(c @ '1'..='5') => self.goto_section(c as u8 - b'0'),
-            KeyCode::Char('m') | KeyCode::Char('.') | KeyCode::Menu if self.focus != Pane::Diff => self.context_menu(),
+            KeyCode::Char('m') | KeyCode::Char('.') | KeyCode::Menu => self.context_menu(),
             KeyCode::Char('v') if self.focus != Pane::Diff => self.toggle_tree_view(),
             KeyCode::Char('I') => self.icon_menu(self.areas.main.x + 2, self.areas.main.y + 1),
             KeyCode::Tab => self.cycle_focus(1),
@@ -2758,7 +2847,10 @@ impl App {
         let step = 0.02;
         let left = matches!(self.focus, Pane::Repos | Pane::Scm);
         match k.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('q') => self.mode = Mode::Normal,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('q') => {
+                self.mode = Mode::Normal;
+                self.save_layout();
+            }
             KeyCode::Char('h') | KeyCode::Left => self.side = (self.side - step).clamp(0.1, 0.8),
             KeyCode::Char('l') | KeyCode::Right => self.side = (self.side + step).clamp(0.1, 0.8),
             KeyCode::Char('k') | KeyCode::Up => {
@@ -2805,6 +2897,14 @@ impl App {
                 self.side = (self.side + d).clamp(0.1, 0.8);
                 self.repos_h = (self.repos_h - d).clamp(0.08, 0.85);
             }
+            Pane::Graph if self.beside => {
+                self.side = (self.side - d).clamp(0.1, 0.8);
+                self.diff_w = (self.diff_w - d).clamp(0.1, 0.9);
+            }
+            Pane::Diff if self.beside => {
+                self.side = (self.side - d).clamp(0.1, 0.8);
+                self.diff_w = (self.diff_w + d).clamp(0.1, 0.9);
+            }
             Pane::Graph => {
                 self.side = (self.side - d).clamp(0.1, 0.8);
                 self.diff_h = (self.diff_h - d).clamp(0.08, 0.9);
@@ -2813,6 +2913,9 @@ impl App {
                 self.side = (self.side - d).clamp(0.1, 0.8);
                 self.diff_h = (self.diff_h + d).clamp(0.08, 0.9);
             }
+        }
+        if self.mode != Mode::Resize {
+            self.save_layout();
         }
     }
 
@@ -2827,6 +2930,10 @@ impl App {
         if p != Pane::Graph && self.editing == Editing::Find {
             self.editing = Editing::None;
         }
+        if !self.visible(p) {
+            self.hidden[pane_index(p)] = false;
+            self.save_layout();
+        }
         self.focus = p;
         match p {
             Pane::Repos | Pane::Scm => self.last_left = p,
@@ -2839,17 +2946,37 @@ impl App {
         }
     }
 
+    /// Move the focus to the visible pane in direction `d` (h j k l), by position on screen.
     fn focus_dir(&mut self, d: char) {
-        let p = match (d, self.focus) {
-            ('h', Pane::Graph | Pane::Diff) => self.last_left,
-            ('l', Pane::Repos | Pane::Scm) => self.last_right,
-            ('j', Pane::Repos) => Pane::Scm,
-            ('k', Pane::Scm) => Pane::Repos,
-            ('j', Pane::Graph) => Pane::Diff,
-            ('k', Pane::Diff) => Pane::Graph,
-            (_, p) => p,
-        };
-        self.set_focus(p);
+        let rects = crate::ui::pane_rects(self, self.areas.main);
+        let cur = rects[pane_index(self.focus)];
+        let (cx, cy) = (cur.x as i32 + cur.width as i32 / 2, cur.y as i32 + cur.height as i32 / 2);
+        let mut best: Option<(i32, Pane)> = None;
+        for (k, r) in rects.iter().enumerate() {
+            let p = PANES[k];
+            if p == self.focus || r.area() == 0 {
+                continue;
+            }
+            let (rx, ry) = (r.x as i32 + r.width as i32 / 2, r.y as i32 + r.height as i32 / 2);
+            let ok = match d {
+                'h' => r.right() <= cur.x + 1,
+                'l' => r.x + 1 >= cur.right(),
+                'k' => r.bottom() <= cur.y + 1,
+                _ => r.y + 1 >= cur.bottom(),
+            };
+            if !ok {
+                continue;
+            }
+            // Remembered pane of that column first, then the nearest.
+            let remembered = (d == 'h' && p == self.last_left) || (d == 'l' && p == self.last_right);
+            let dist = (rx - cx).abs() + (ry - cy).abs() - if remembered { 10_000 } else { 0 };
+            if best.is_none_or(|(b, _)| dist < b) {
+                best = Some((dist, p));
+            }
+        }
+        if let Some((_, p)) = best {
+            self.set_focus(p);
+        }
     }
 
     /// Set a graph column edge to screen column `x` while dragging.
@@ -2951,14 +3078,105 @@ impl App {
                 let y = self.areas.graph_list.y + pos.saturating_sub(scroll) as u16;
                 self.graph_menu(sel, self.areas.graph_list.x + 10, y + 1);
             }
-            Pane::Diff => {}
+            Pane::Diff if self.bottom == Bottom::Output => self.output_menu(self.areas.diff.x + 4, self.areas.diff.y + 2),
+            Pane::Diff if self.show_editor() => {
+                let (x, y) = (self.areas.editor_text.x + 2, self.areas.editor_text.y + 1);
+                self.editor_menu(x, y);
+            }
+            Pane::Diff => {
+                if self.editor.is_some() {
+                    let items = vec![MenuItem { hint: "x".into(), ..item("Show File View", |app| app.toggle_patch_view()) }];
+                    self.menu = Some(Menu::new(self.areas.diff.x + 4, self.areas.diff.y + 2, items));
+                }
+            }
         }
+    }
+
+    /// Click or drag in the OUTPUT text at screen row `y`. A double click on a
+    /// command selects it with its output.
+    fn output_mouse(&mut self, y: u16, drag: bool, dbl: bool) {
+        let body = self.areas.out_body;
+        let n = self.out.lines.len();
+        if n == 0 {
+            return;
+        }
+        if drag {
+            // Dragging past the edges scrolls.
+            if y < body.y {
+                self.out.follow = false;
+                self.out.scroll = self.out.scroll.saturating_sub(1);
+            } else if y >= body.bottom() {
+                self.out.scroll += 1;
+            }
+        }
+        let row = (y.clamp(body.y, body.bottom().saturating_sub(1)) - body.y) as usize;
+        let i = (self.out.scroll + row).min(n - 1);
+        if drag {
+            if let Some(s) = self.out.sel.as_mut() {
+                s.1 = i;
+            }
+            return;
+        }
+        if dbl {
+            let start = self.out.lines[..=i].iter().rposition(|l| l.is_command()).unwrap_or(i);
+            let end = self.out.lines[start + 1..].iter().position(|l| l.is_command()).map(|p| start + p).unwrap_or(n - 1);
+            self.out.sel = Some((start, end));
+            self.out.dragging = false;
+            return self.copy_output(None);
+        }
+        self.out.follow = false;
+        self.out.sel = Some((i, i));
+        self.out.dragging = true;
+    }
+
+    /// Copy lines of the OUTPUT panel (the selection when `range` is None).
+    fn copy_output(&mut self, range: Option<(usize, usize)>) {
+        let Some((a, b)) = range.or(self.out.sel) else {
+            return self.toast("Select lines with the mouse first (or use the menu: m)", false);
+        };
+        let (a, b) = (a.min(b), a.max(b).min(self.out.lines.len().saturating_sub(1)));
+        let text: Vec<String> = self.out.lines[a..=b].iter().map(|l| l.plain()).collect();
+        let n = text.len();
+        let text = text.join("\n") + "\n";
+        crate::copy_to_clipboard(&text);
+        self.clipboard = text;
+        self.toast(format!("Copied {n} line{}", if n == 1 { "" } else { "s" }), false);
+    }
+
+    /// Menu of the OUTPUT panel.
+    fn output_menu(&mut self, x: u16, y: u16) {
+        let (verbose, follow) = (self.out.verbose, self.out.follow);
+        let has_sel = self.out.sel.is_some();
+        let items = vec![
+            MenuItem { enabled: has_sel, hint: "y".into(), ..item("Copy Selection", |app| app.copy_output(None)) },
+            item("Copy Last Command and Output", |app| {
+                let start = app.out.lines.iter().rposition(|l| l.is_command());
+                if let Some(s) = start {
+                    let end = app.out.lines.len() - 1;
+                    app.copy_output(Some((s, end)));
+                }
+            }),
+            item("Copy All", |app| {
+                let n = app.out.lines.len();
+                if n > 0 {
+                    app.copy_output(Some((0, n - 1)));
+                }
+            }),
+            MenuItem::sep(),
+            MenuItem { checked: Some(verbose), hint: "v".into(), ..item("Show Background Commands", |app| app.out_button(OutBtn::Verbose)) },
+            MenuItem { checked: Some(follow), hint: "G".into(), ..item("Follow New Output", |app| app.out_button(OutBtn::Follow)) },
+            MenuItem { hint: "x".into(), ..item("Clear", |app| app.out_button(OutBtn::Clear)) },
+            MenuItem::sep(),
+            MenuItem { hint: "c".into(), ..item("Back to Changes", |app| app.bottom = Bottom::Changes) },
+        ];
+        self.menu = Some(Menu::new(x, y, items).titled("Output"));
     }
 
     /// Function keys, htop style. Work everywhere except inside dialogs/menus.
     fn fkey(&mut self, n: u8) -> bool {
         match n {
-            1 => self.help = !self.help,
+            1 if self.help => self.help = false,
+            1 => self.open_help(),
             2 => {
                 self.set_focus(Pane::Scm);
                 self.editing = Editing::Message;
@@ -2984,9 +3202,13 @@ impl App {
     }
 
     fn cycle_focus(&mut self, d: i32) {
-        let order = [Pane::Repos, Pane::Scm, Pane::Graph, Pane::Diff];
-        let i = order.iter().position(|p| *p == self.focus).unwrap_or(0) as i32;
-        self.set_focus(order[(i + d).rem_euclid(4) as usize]);
+        let i = pane_index(self.focus) as i32;
+        for step in 1..=4 {
+            let p = PANES[(i + d * step).rem_euclid(4) as usize];
+            if self.visible(p) {
+                return self.set_focus(p);
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -3030,12 +3252,17 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Right) => self.right_click(x, y),
             MouseEventKind::Drag(MouseButton::Left) if self.editor_drag => self.editor_mouse(x, y, true, false),
+            MouseEventKind::Drag(MouseButton::Left) if self.out.dragging => self.output_mouse(y, true, false),
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(s) = self.drag {
                     let a = self.areas.main;
                     match s {
                         Split::Side => self.side = ((x.saturating_sub(a.x) + 1) as f32 / a.width.max(1) as f32).clamp(0.1, 0.8),
                         Split::ReposScm => self.repos_h = ((y.saturating_sub(a.y) + 1) as f32 / a.height.max(1) as f32).clamp(0.08, 0.85),
+                        Split::GraphDiff if self.beside => {
+                            let rc = self.areas.right;
+                            self.diff_w = (1.0 - (x.saturating_sub(rc.x) + 1) as f32 / rc.width.max(1) as f32).clamp(0.1, 0.9);
+                        }
                         Split::GraphDiff => self.diff_h = (1.0 - (y.saturating_sub(a.y) + 1) as f32 / a.height.max(1) as f32).clamp(0.08, 0.9),
                         Split::Col(k) => self.drag_column(k, x),
                     }
@@ -3043,10 +3270,17 @@ impl App {
             }
             MouseEventKind::Up(_) => {
                 self.editor_drag = false;
-                if let Some(Split::Col(_)) = self.drag.take() {
-                    self.save_columns();
+                if std::mem::take(&mut self.out.dragging) && self.out.sel.is_some_and(|(a, b)| a != b) {
+                    self.copy_output(None);
+                }
+                match self.drag.take() {
+                    Some(Split::Col(_)) => self.save_columns(),
+                    Some(_) => self.save_layout(),
+                    None => {}
                 }
             }
+            MouseEventKind::ScrollDown if self.help => self.help_scroll += 3,
+            MouseEventKind::ScrollUp if self.help => self.help_scroll = self.help_scroll.saturating_sub(3),
             MouseEventKind::ScrollDown => self.scroll_at(x, y, 3),
             MouseEventKind::ScrollUp => self.scroll_at(x, y, -3),
             _ => self.dirty = false,
@@ -3152,6 +3386,7 @@ impl App {
                 self.save_columns();
             }
             Hit::Splitter(s) => self.drag = Some(s),
+            Hit::Section(n) if self.mode == Mode::Pane => self.toggle_pane(PANES[(n as usize - 1).min(3)]),
             Hit::Section(n) => self.goto_section(n),
             Hit::RepoRow(i) => self.set_active(i),
             Hit::AddRepo => self.add_repo_dialog(),
@@ -3261,6 +3496,9 @@ impl App {
             Hit::EditorPatch => self.toggle_patch_view(),
             Hit::EditorHunk(a) => self.editor_hunk_action(a),
             Hit::Update => self.update_dialog(),
+            Hit::Bar(a) => self.bar_action(a),
+            Hit::OutputBody => self.output_mouse(y, false, dbl),
+            Hit::HidePane(n) => self.toggle_pane(PANES[(n as usize).saturating_sub(1).min(3)]),
             _ => {}
         }
     }
@@ -3280,6 +3518,9 @@ impl App {
         let my = y + 1;
         match self.hit_at(x, y) {
             Some(Hit::GraphHeader) | Some(Hit::Splitter(Split::Col(_))) => self.header_menu(mx, my),
+            // The bottom bar and the pane borders: the View menu.
+            Some(Hit::Section(_)) => self.view_menu(mx, y.saturating_sub(13)),
+            Some(Hit::Splitter(_)) => self.view_menu(mx, my),
             Some(Hit::RepoRow(i)) => {
                 self.set_active(i);
                 self.repo_menu(i, mx, my);
@@ -3472,6 +3713,10 @@ impl App {
                 lines.push(OutLine { kind: k, time: String::new(), repo: String::new(), text: l.clone(), meta: String::new() });
             }
         }
+        // Old entries dropped from the front shift every line: drop the selection.
+        if self.out.lines.first().map(|l| (&l.time, &l.text)) != lines.first().map(|l| (&l.time, &l.text)) {
+            self.out.sel = None;
+        }
         self.out.lines = lines;
         self.out.built_seq = seq;
         self.out.built_verbose = self.out.verbose;
@@ -3500,6 +3745,8 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => o.follow = true,
             KeyCode::Char('v') => self.out_button(OutBtn::Verbose),
             KeyCode::Char('x') => self.out_button(OutBtn::Clear),
+            KeyCode::Char('y') => return self.copy_output(None),
+            KeyCode::Esc => self.out.sel = None,
             KeyCode::Char('c') => self.bottom = Bottom::Changes,
             _ => {}
         }
@@ -3695,7 +3942,7 @@ impl App {
         match k.code {
             KeyCode::F(3) | KeyCode::F(9) => false,
             KeyCode::F(_) => true,
-            KeyCode::Char('n') if ctrl => true,
+            KeyCode::Char('n' | 'b' | 'p') if ctrl => true,
             KeyCode::Char('1'..='5' | 'h' | 'j' | 'k' | 'l' | '=' | '+' | '-' | 'f') if alt => true,
             KeyCode::Left | KeyCode::Right if alt => true,
             _ => false,
@@ -4437,6 +4684,222 @@ impl App {
                 e.ensure_visible();
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout: which panes show, and where CHANGES goes
+// ---------------------------------------------------------------------------
+
+/// Every pane, in the order of their numbers (Output lives in the CHANGES pane).
+pub const PANES: [Pane; 4] = [Pane::Repos, Pane::Scm, Pane::Graph, Pane::Diff];
+const PANE_NAMES: [&str; 4] = ["Repositories", "Source Control", "Git Graph", "Changes / Output"];
+const PANE_KEYS: [&str; 4] = ["repos", "scm", "graph", "changes"];
+
+pub fn pane_index(p: Pane) -> usize {
+    match p {
+        Pane::Repos => 0,
+        Pane::Scm => 1,
+        Pane::Graph => 2,
+        Pane::Diff => 3,
+    }
+}
+
+impl App {
+    pub fn visible(&self, p: Pane) -> bool {
+        !self.hidden[pane_index(p)]
+    }
+
+    /// `[layout]` in config.toml: hidden panes, where CHANGES goes, pane sizes.
+    fn load_layout(&mut self) {
+        let Some(toml::Value::Table(t)) = crate::theme::config_get("layout") else { return };
+        if let Some(h) = t.get("hidden").and_then(|v| v.as_array()) {
+            for (k, key) in PANE_KEYS.iter().enumerate() {
+                self.hidden[k] = h.iter().any(|v| v.as_str() == Some(key));
+            }
+            if self.hidden.iter().all(|h| *h) {
+                self.hidden = [false; 4];
+            }
+        }
+        self.beside = t.get("changes").and_then(|v| v.as_str()) == Some("beside");
+        let f = |k: &str| t.get(k).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))).map(|v| v as f32);
+        if let Some(v) = f("side") {
+            self.side = v.clamp(0.1, 0.8);
+        }
+        if let Some(v) = f("repos_height") {
+            self.repos_h = v.clamp(0.08, 0.85);
+        }
+        if let Some(v) = f("changes_height") {
+            self.diff_h = v.clamp(0.08, 0.9);
+        }
+        if let Some(v) = f("changes_width") {
+            self.diff_w = v.clamp(0.1, 0.9);
+        }
+        // Start where something is visible.
+        if !self.visible(self.focus) {
+            if let Some(p) = PANES.iter().find(|p| self.visible(**p)) {
+                self.focus = *p;
+            }
+        }
+    }
+
+    fn save_layout(&self) {
+        let mut t = toml::Table::new();
+        let hidden: Vec<toml::Value> = PANE_KEYS.iter().enumerate().filter(|(k, _)| self.hidden[*k]).map(|(_, s)| toml::Value::String(s.to_string())).collect();
+        t.insert("hidden".into(), toml::Value::Array(hidden));
+        t.insert("changes".into(), toml::Value::String(if self.beside { "beside" } else { "below" }.into()));
+        let r = |v: f32| toml::Value::Float((v as f64 * 1000.0).round() / 1000.0);
+        t.insert("side".into(), r(self.side));
+        t.insert("repos_height".into(), r(self.repos_h));
+        t.insert("changes_height".into(), r(self.diff_h));
+        t.insert("changes_width".into(), r(self.diff_w));
+        crate::theme::config_set("layout", toml::Value::Table(t));
+    }
+
+    /// Show or hide a pane. The last visible pane cannot be hidden.
+    pub fn toggle_pane(&mut self, p: Pane) {
+        let k = pane_index(p);
+        if self.hidden[k] {
+            self.hidden[k] = false;
+        } else {
+            if self.hidden.iter().filter(|h| !**h).count() == 1 {
+                return self.toast("At least one pane stays visible", false);
+            }
+            self.hidden[k] = true;
+            if self.maximized == Some(p) {
+                self.maximized = None;
+            }
+            if self.focus == p {
+                // The other pane of the same column, else any visible one.
+                let sibling = match p {
+                    Pane::Repos => Pane::Scm,
+                    Pane::Scm => Pane::Repos,
+                    Pane::Graph => Pane::Diff,
+                    Pane::Diff => Pane::Graph,
+                };
+                let next = if self.visible(sibling) { sibling } else { *PANES.iter().find(|q| self.visible(**q)).unwrap_or(&sibling) };
+                self.set_focus(next);
+            }
+        }
+        self.save_layout();
+    }
+
+    /// Ctrl+B, like VSCode: show or hide the left column (Repositories and Source Control).
+    fn toggle_sidebar(&mut self) {
+        let left_shown = self.visible(Pane::Repos) || self.visible(Pane::Scm);
+        if left_shown {
+            if !self.visible(Pane::Graph) && !self.visible(Pane::Diff) {
+                return self.toast("At least one pane stays visible", false);
+            }
+            self.hidden[0] = true;
+            self.hidden[1] = true;
+            if matches!(self.focus, Pane::Repos | Pane::Scm) {
+                let p = if self.visible(self.last_right) { self.last_right } else if self.visible(Pane::Diff) { Pane::Diff } else { Pane::Graph };
+                self.set_focus(p);
+            }
+        } else {
+            self.hidden[0] = false;
+            self.hidden[1] = false;
+        }
+        self.save_layout();
+    }
+
+    fn toggle_beside(&mut self) {
+        self.beside = !self.beside;
+        self.save_layout();
+    }
+
+    fn reset_layout(&mut self) {
+        self.hidden = [false; 4];
+        self.beside = false;
+        self.side = 0.28;
+        self.repos_h = 0.30;
+        self.diff_h = 0.38;
+        self.diff_w = 0.5;
+        self.maximized = None;
+        self.save_layout();
+    }
+
+    /// Pane mode (Ctrl+p): every key acts on the layout, like zellij.
+    fn pane_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Char(c @ '1'..='5') => {
+                let n = (c as u8 - b'1').min(3) as usize;
+                self.toggle_pane(PANES[n]);
+            }
+            KeyCode::Char('b') => self.toggle_beside(),
+            KeyCode::Char('s') => self.toggle_sidebar(),
+            KeyCode::Char('z') | KeyCode::Char('f') => self.toggle_max(),
+            KeyCode::Char('r') => self.reset_layout(),
+            KeyCode::Char('h') | KeyCode::Left => self.focus_dir('h'),
+            KeyCode::Char('l') | KeyCode::Right => self.focus_dir('l'),
+            KeyCode::Char('j') | KeyCode::Down => self.focus_dir('j'),
+            KeyCode::Char('k') | KeyCode::Up => self.focus_dir('k'),
+            KeyCode::Tab => self.cycle_focus(1),
+            KeyCode::Char('n') if k.modifiers.contains(KeyModifiers::CONTROL) => self.mode = Mode::Resize,
+            _ => self.mode = Mode::Normal,
+        }
+    }
+
+    fn open_help(&mut self) {
+        self.help = true;
+        self.help_scroll = 0;
+    }
+
+    /// A click on a key hint in the bottom bar.
+    fn bar_action(&mut self, a: BarAct) {
+        match a {
+            BarAct::PaneMode => self.mode = if self.mode == Mode::Pane { Mode::Normal } else { Mode::Pane },
+            BarAct::ResizeMode => self.mode = if self.mode == Mode::Resize { Mode::Normal } else { Mode::Resize },
+            BarAct::Done => {
+                self.mode = Mode::Normal;
+                self.save_layout();
+            }
+            BarAct::Menu => {
+                if self.editor_focused() {
+                    let (x, y) = (self.areas.editor_text.x + 2, self.areas.editor_text.y + 1);
+                    self.editor_menu(x, y);
+                } else {
+                    self.context_menu();
+                }
+            }
+            BarAct::Help => self.open_help(),
+            BarAct::Quit => self.quit(),
+            BarAct::Save => {
+                self.editor_save();
+            }
+            BarAct::Beside => self.toggle_beside(),
+            BarAct::SideBar => self.toggle_sidebar(),
+            BarAct::Zoom => self.toggle_max(),
+            BarAct::ResetLayout => self.reset_layout(),
+        }
+    }
+
+    /// The View menu: panes on/off and where CHANGES goes.
+    pub fn view_menu(&mut self, x: u16, y: u16) {
+        let mut items = vec![];
+        for (k, p) in PANES.iter().enumerate() {
+            let p = *p;
+            let key = format!("{}", k + 1);
+            items.push(MenuItem { checked: Some(!self.hidden[k]), hint: key, ..item(PANE_NAMES[k], move |app| app.toggle_pane(p)) });
+        }
+        items.push(MenuItem::sep());
+        items.push(MenuItem { checked: Some(!self.beside), ..item("Changes Below the Graph", |app| {
+            if app.beside {
+                app.toggle_beside();
+            }
+        }) });
+        items.push(MenuItem { checked: Some(self.beside), ..item("Changes Beside the Graph", |app| {
+            if !app.beside {
+                app.toggle_beside();
+            }
+        }) });
+        items.push(MenuItem::sep());
+        let left = self.visible(Pane::Repos) || self.visible(Pane::Scm);
+        items.push(MenuItem { hint: "Ctrl+B".into(), ..item(if left { "Hide Side Bar" } else { "Show Side Bar" }, |app| app.toggle_sidebar()) });
+        items.push(MenuItem { hint: "z".into(), ..item("Zoom the Focused Pane", |app| app.toggle_max()) });
+        items.push(item("Reset Layout", |app| app.reset_layout()));
+        self.menu = Some(Menu::new(x, y, items).titled("View"));
     }
 }
 

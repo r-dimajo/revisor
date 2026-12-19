@@ -52,7 +52,9 @@ both cases:
   checkout…) is listed with its time, repository, exit code, duration and full
   stdout/stderr. Failures are shown in red, and a `✗N` badge on the tab counts the
   errors you haven't looked at yet. Error dialogs have a *Show Output* button. Tick
-  *Background* to also see the refresh commands anygit runs on its own.
+  *Background* to also see the refresh commands anygit runs on its own. Drag over lines
+  to select and copy them (double-click copies a command with its output), or use the
+  panel's menu (`m`) to copy the last command or everything.
 - **File trees with icons.** File lists (Staged / Changes and a commit's changed files)
   show as a folder tree, with single-child folders compacted like VSCode (`src/net/http`),
   or as a flat list (`v` or `F4`). Folders collapse, and staging or discarding a folder
@@ -67,9 +69,15 @@ both cases:
 - **Resizable graph columns.** Drag the `│` edges in the graph header. Double-click an
   edge to reset it, and right-click the header to hide Date, Author or Commit. From the
   keyboard: `Ctrl+n`, then `c` picks a column and `<` / `>` resize it.
-- **Panes like zellij.** Drag any border with the mouse, or press `Ctrl+n` for resize
-  mode. `Alt+h/j/k/l` moves focus, `Alt+=`/`Alt+-` grows or shrinks the focused pane,
-  and `Alt+f` makes it fullscreen.
+- **Panes like zellij.** The bottom bar stays short: the context menu (`m`), the modes
+  and help. The `×` in a pane's title hides it (for example the graph, to give the file
+  view the whole column); its number in the bottom bar brings it back. `Ctrl+p` enters
+  pane mode, where `1`–`4` hide or show a pane, `b` puts
+  Changes beside the graph instead of below it, `s` hides the side bar (also `Ctrl+b`
+  everywhere) and `r` resets. Drag any border with the mouse, or press `Ctrl+n` for
+  resize mode. `Alt+h/j/k/l` moves focus to the pane on that side, `Alt+=`/`Alt+-`
+  grows or shrinks the focused pane, and `Alt+f` makes it fullscreen. The layout and
+  sizes are saved.
 - **Fast.** Every git call runs on a background thread, so the UI never blocks. Laying
   out a 30,000-commit graph takes about 7 ms. Idle CPU stays under 1% and memory at a
   few MB. History loads 1,000 commits at a time and the next page loads when you reach
@@ -102,7 +110,9 @@ Notes:
   in the graph shows that commit against its parent (read-only); `e` opens the working
   copy instead.
 - `Alt+C` folds or unfolds the unchanged regions (click a fold to open it), `Alt+D`
-  turns the inline deleted lines off, `Alt+X` switches to the classic patch.
+  turns the inline deleted lines off, `Alt+X` switches to the classic patch. While you
+  type, a new change is only marked in the gutter, so the text does not jump; its
+  deleted lines show up when you save.
 - Edits are kept when you look at another file: the file gets a `●` in Source Control,
   and quitting asks whether to save.
 - If an agent (or another editor) writes the file while it is open, anygit reloads it. If
@@ -204,14 +214,15 @@ repositories.
 
 | Where | Keys |
 |---|---|
-| Global | `1`–`5` / `Alt+1`–`5` jump to pane · `Tab` cycle panes · `Alt+hjkl` focus · `Ctrl+n` resize mode · `Alt+= / Alt+-` grow/shrink · `Alt+f` / `z` fullscreen · `[` `]` switch repo · `f` fetch · `p` pull · `P` push · `S` sync · `R` refresh · `O` git output · `i` write message · `v` tree/list · `T` color theme · `I` icon theme · `U` update · `m` context menu · `?` help · `q` quit |
+| Global | `1`–`5` / `Alt+1`–`5` jump to pane · `Tab` cycle panes · `Alt+hjkl` focus · `Ctrl+p` pane mode · `Ctrl+b` side bar · `Ctrl+n` resize mode · `Alt+= / Alt+-` grow/shrink · `Alt+f` / `z` fullscreen · `[` `]` switch repo · `f` fetch · `p` pull · `P` push · `S` sync · `R` refresh · `O` git output · `i` write message · `v` tree/list · `T` color theme · `I` icon theme · `U` update · `m` context menu · `?` help · `q` quit |
 | Function keys | `F1` help · `F2` commit message · `F3` find · `F4` tree/list · `F5` refresh · `F6` branches · `F7` pull · `F8` push · `F9` context menu · `F10` quit |
 | Menus | `j`/`k` move · `1`–`9` pick · first letter jumps · `Enter` run · `Esc` close |
 | Source Control | `Ctrl+Enter` / `Alt+Enter` / `Ctrl+s` commit · `Space` stage/unstage (file, folder, group) · `Enter` / `e` focus the file · `E` external editor · `h`/`l` collapse/expand folder · `d` discard · `a` / `u` stage/unstage all · `c` primary button |
 | Git Graph | `Enter`/`l` details · `Esc`/`h` close · `J`/`K` next/prev file (`Enter` opens its diff) · `y` copy hash · `m` actions menu · `o` checkout · `b` branch · `t` tag · `r` toggle remotes · `c` compact rows · `/` find · `n`/`N` |
 | Patch view | `x` / `e` back to the file view · `j`/`k` scroll · `{` `}` previous/next hunk · `h`/`l` horizontal scroll |
 | File view | `Ctrl+S` save · `Esc` back to the list · `Ctrl+W` close · `Alt+N` / `Alt+P` next/previous change (across files and repos) · `Alt+S` / `Alt+U` / `Alt+R` stage / unstage / revert change · `Alt+C` fold unchanged · `Alt+D` inline diff · `Alt+X` patch view · `Ctrl+Z` / `Ctrl+Y` undo/redo · `Ctrl+C` `X` `V` · `Ctrl+A` · `Ctrl+D` duplicate line · `Ctrl+K` cut line · `Alt+↑↓` move lines · `Ctrl+F` / `F3` find · `Ctrl+G` go to line · `Ctrl+O` external editor · `F9` menu · `Alt+1`–`5` panes · read-only views: `j`/`k`, `g`/`G`, `/`, `e` edit working copy |
-| Output | `O` show/hide · `j`/`k` scroll · `G` follow · `v` background commands · `x` clear · `c` back to Changes |
+| Output | `O` show/hide · `j`/`k` scroll · drag to select, double-click a command · `y` / `Ctrl+c` copy · `m` menu · `G` follow · `v` background commands · `x` clear · `c` back to Changes |
+| Pane mode (`Ctrl+p`) | `1`–`4` show/hide pane · `b` Changes beside/below the graph · `s` side bar · `z` zoom · `r` reset layout · `Esc` done |
 | Resize mode (`Ctrl+n`) | `hjkl` move borders · `+`/`-` grow/shrink · `c` pick graph column · `<` `>` narrow/widen it · `0` reset columns |
 | Mouse | click, right-click menus, double-click a branch label to check it out, drag pane borders and graph column edges, wheel |
 
@@ -262,7 +273,8 @@ anygit themes                                      # list
 Config keys in `~/.config/anygit/config.toml`: `theme`, `icons` (`seti`, `material`,
 `codicons`, `dots`, `none`), `file_view` (`tree` or `list`), `compact_graph`,
 `graph_columns` (widths of graph, date, author and commit columns; 0 means auto for the
-graph and hidden for the others), `editor` (external editor command) and
+graph and hidden for the others), `[layout]` (`hidden` panes, `changes = "below"` or
+`"beside"`, and pane sizes), `editor` (external editor command) and
 `check_updates` (`false` turns off the daily update check). `--icons NAME` / `--no-icons` override the icon set.
 
 *Customize Current Theme…* in the picker opens the current theme in `$EDITOR` and

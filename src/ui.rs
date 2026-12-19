@@ -102,7 +102,16 @@ fn frame_box(buf: &mut Buffer, r: Rect, title: &str, right: &str, focused: bool,
 
 /// A pane frame whose title starts with an htop-style section number badge.
 fn pane_box(app: &mut App, buf: &mut Buffer, r: Rect, n: u8, title: &str, right: &str, focused: bool, th: &Theme) -> Rect {
-    let inner = frame_box(buf, r, &format!("{n} {title}"), right, focused, th);
+    // "×" in the top-right corner hides the pane (its number brings it back).
+    let right = if right.is_empty() { "×".to_string() } else { format!("{right}  ×") };
+    let inner = frame_box(buf, r, &format!("{n} {title}"), &right, focused, th);
+    if r.width > 30 && app.maximized.is_none() {
+        let x = r.right().saturating_sub(4);
+        let close = Rect { x, y: r.y, width: 3, height: 1 };
+        let st = if hovered(app, close) { Style::new().fg(th.fg).bg(th.hover).add_modifier(Modifier::BOLD) } else { fg(th.dim) };
+        put(buf, x, r.y, 3, " × ", st);
+        app.hits.push((close, Hit::HidePane(n)));
+    }
     if r.width > 8 {
         let badge = Rect { x: r.x + 2, y: r.y, width: 3, height: 1 };
         let st = if focused { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim).add_modifier(Modifier::BOLD) };
@@ -200,21 +209,53 @@ fn compute_areas(app: &App, area: Rect) -> Areas {
         }
         return a;
     }
-    let side_w = ((main.width as f32 * app.side).round() as u16).clamp(20.min(main.width), main.width.saturating_sub(30).max(20.min(main.width)));
-    let left = Rect { width: side_w, ..main };
-    let right = Rect { x: main.x + side_w, width: main.width - side_w, ..main };
-    let rh = ((main.height as f32 * app.repos_h).round() as u16).clamp(3.min(main.height), main.height.saturating_sub(6).max(3.min(main.height)));
-    a.repos = Rect { height: rh, ..left };
-    a.scm = Rect { y: left.y + rh, height: left.height - rh, ..left };
-    let mut gh = ((main.height as f32 * (1.0 - app.diff_h)).round() as u16).clamp(5.min(main.height), main.height.saturating_sub(3).max(5.min(main.height)));
-    // Like VSCode: an open file gets the whole right column while you work in
-    // Source Control or in the file (focus the graph with 3 to bring it back).
-    if app.editor.is_some() && app.bottom == Bottom::Changes && matches!(app.focus, Pane::Scm | Pane::Diff) {
-        gh = 0;
-    }
-    a.graph = Rect { height: gh, ..right };
-    a.diff = Rect { y: right.y + gh, height: right.height - gh, ..right };
+    [a.repos, a.scm, a.graph, a.diff] = pane_rects(app, main);
+    a.right = a.graph.union(a.diff);
     a
+}
+
+/// Where each visible pane goes (Repositories, Source Control, Graph, Changes),
+/// ignoring zoom. Hidden panes get an empty rectangle and their neighbours grow.
+pub fn pane_rects(app: &App, main: Rect) -> [Rect; 4] {
+    let v = |p| app.visible(p);
+    let has_left = v(Pane::Repos) || v(Pane::Scm);
+    let has_right = v(Pane::Graph) || v(Pane::Diff);
+    let (left, right) = match (has_left, has_right) {
+        (true, true) => {
+            let side_w = ((main.width as f32 * app.side).round() as u16).clamp(20.min(main.width), main.width.saturating_sub(30).max(20.min(main.width)));
+            (Rect { width: side_w, ..main }, Rect { x: main.x + side_w, width: main.width - side_w, ..main })
+        }
+        (true, false) => (main, Rect::default()),
+        _ => (Rect::default(), main),
+    };
+    let (mut repos, mut scm) = (Rect::default(), Rect::default());
+    match (v(Pane::Repos), v(Pane::Scm)) {
+        (true, true) => {
+            let rh = ((left.height as f32 * app.repos_h).round() as u16).clamp(3.min(left.height), left.height.saturating_sub(6).max(3.min(left.height)));
+            repos = Rect { height: rh, ..left };
+            scm = Rect { y: left.y + rh, height: left.height - rh, ..left };
+        }
+        (true, false) => repos = left,
+        (false, true) => scm = left,
+        _ => {}
+    }
+    let (mut graph, mut diff) = (Rect::default(), Rect::default());
+    match (v(Pane::Graph), v(Pane::Diff)) {
+        (true, true) if app.beside => {
+            let dw = ((right.width as f32 * app.diff_w).round() as u16).clamp(20.min(right.width), right.width.saturating_sub(20).max(20.min(right.width)));
+            graph = Rect { width: right.width - dw, ..right };
+            diff = Rect { x: right.x + right.width - dw, width: dw, ..right };
+        }
+        (true, true) => {
+            let gh = ((right.height as f32 * (1.0 - app.diff_h)).round() as u16).clamp(5.min(right.height), right.height.saturating_sub(3).max(5.min(right.height)));
+            graph = Rect { height: gh, ..right };
+            diff = Rect { y: right.y + gh, height: right.height - gh, ..right };
+        }
+        (true, false) => graph = right,
+        (false, true) => diff = right,
+        _ => {}
+    }
+    [repos, scm, graph, diff]
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -247,19 +288,26 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // Splitters (drag the borders with the mouse).
     if app.maximized.is_none() {
         let m = a.main;
-        app.hits.push((Rect { x: a.repos.right().saturating_sub(1), y: m.y, width: 2, height: m.height }, Hit::Splitter(Split::Side)));
-        app.hits.push((Rect { x: a.repos.x, y: a.repos.bottom().saturating_sub(1), width: a.repos.width.saturating_sub(1), height: 2 }, Hit::Splitter(Split::ReposScm)));
-        if a.graph.height > 0 {
-            app.hits.push((Rect { x: a.graph.x + 1, y: a.graph.bottom().saturating_sub(1), width: a.graph.width.saturating_sub(1), height: 2 }, Hit::Splitter(Split::GraphDiff)));
-        }
-        if let Some(s) = app.drag {
-            let r = match s {
-                Split::Side => Rect { x: a.repos.right() - 1, y: m.y, width: 1, height: m.height },
-                Split::ReposScm => Rect { x: a.repos.x, y: a.repos.bottom() - 1, width: a.repos.width, height: 1 },
-                Split::GraphDiff => Rect { x: a.graph.x, y: a.graph.bottom() - 1, width: a.graph.width, height: 1 },
-                Split::Col(_) => Rect::default(),
-            };
-            buf.set_style(r, fg(th.accent));
+        let left = a.repos.union(a.scm);
+        // Only the borders between two visible panes can be dragged.
+        let side = (left.area() > 0 && a.right.area() > 0).then(|| Rect { x: left.right().saturating_sub(1), y: m.y, width: 1, height: m.height });
+        let repos_scm = (a.repos.area() > 0 && a.scm.area() > 0).then(|| Rect { x: a.repos.x, y: a.repos.bottom().saturating_sub(1), width: a.repos.width, height: 1 });
+        let graph_diff = (a.graph.area() > 0 && a.diff.area() > 0).then(|| {
+            if app.beside {
+                Rect { x: a.graph.right().saturating_sub(1), y: a.graph.y, width: 1, height: a.graph.height }
+            } else {
+                Rect { x: a.graph.x, y: a.graph.bottom().saturating_sub(1), width: a.graph.width, height: 1 }
+            }
+        });
+        for (r, s) in [(side, Split::Side), (repos_scm, Split::ReposScm), (graph_diff, Split::GraphDiff)] {
+            let Some(r) = r else { continue };
+            // A little wider than the border line, to be easy to grab.
+            // Only the border line itself: the row below is the next pane's title
+            // (tabs, toggles), which must stay clickable.
+            app.hits.push((r, Hit::Splitter(s)));
+            if app.drag == Some(s) {
+                buf.set_style(r, fg(th.accent));
+            }
         }
     }
     draw_status(app, buf, a.status, &th);
@@ -1185,6 +1233,7 @@ fn draw_diff(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut A
     }
     if app.bottom == Bottom::Output {
         draw_output(app, buf, r, inner, x, th);
+        areas.out_body = inner;
         return None;
     }
     if app.show_editor() {
@@ -1304,8 +1353,8 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
     let tw: u16 = toggles.iter().map(|(l, _)| l.width() as u16 + 2).sum();
     let rw = right.width() as u16;
     // The title comes first: the toggles (also in the F9 menu) only when they fit.
-    let title_w = (ed.path.width() + versions.width() + ed.lang().width() + 18) as u16;
-    let show_toggles = r.width.saturating_sub(tabs_end - r.x) > rw + tw + title_w;
+    // The toggles come before the title details: the path gets truncated instead.
+    let show_toggles = r.width.saturating_sub(tabs_end - r.x) > rw + tw + 16;
     let reserve = rw + 2 + if show_toggles { tw } else { 0 };
     let mut tx = tabs_end;
     let end = r.right().saturating_sub(reserve + 1);
@@ -1348,10 +1397,11 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
     let digits = ed.lines.len().max(ed.base.as_ref().map(|b| b.len()).unwrap_or(0)).to_string().len().max(3) as u16;
     // Actions for the change under the cursor, on its first row.
     let acts = crate::app::hunk_actions(ed);
-    let cur_hunk = if ed.base.is_some() && !acts.is_empty() { ed.hunk_at(ed.row).map(|k| ed.hunks[k]) } else { None };
+    // Not on a change still being typed: buttons popping up would cover the text.
+    let cur_hunk = if ed.base.is_some() && !acts.is_empty() { ed.hunk_at(ed.row).map(|k| ed.hunks[k]).filter(|h| !ed.fresh(h)) } else { None };
     let hunk_row = cur_hunk.map(|h| {
         let first_line = ed.line_vrow.get(h.new_start).copied().unwrap_or(ed.vrows.len());
-        if ed.inline { first_line.saturating_sub(h.old_len) } else { first_line }
+        if ed.inline && !ed.fresh(&h) { first_line.saturating_sub(h.old_len) } else { first_line }
     });
     let mut hunk_btns: Vec<(Rect, &str, crate::app::HunkAct)> = vec![];
     let gutter = digits + 3;
@@ -1383,7 +1433,7 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
                 let (glyph, c) = match mark {
                     Some(Mark::Added) => ("▎", th.green),
                     Some(Mark::Modified) => ("▎", th.blue),
-                    None if !ed.inline && ed.deleted_above.contains(&i) => ("▔", th.red),
+                    None if (!ed.inline || ed.deleted_hidden.contains(&i)) && ed.deleted_above.contains(&i) => ("▔", th.red),
                     None => (" ", th.fg),
                 };
                 put(buf, body.x + digits + 1, y, 1, glyph, fg(c));
@@ -1530,10 +1580,15 @@ fn draw_output(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
     let h = inner.height as usize;
     let max = o.lines.len().saturating_sub(h);
     let scroll = if o.follow { max } else { o.scroll.min(max) };
+    let sel = o.sel.map(|(a, b)| (a.min(b), a.max(b)));
     for (vi, l) in o.lines.iter().skip(scroll).take(h).enumerate() {
         let yy = inner.y + vi as u16;
         let rr = row(inner, yy);
         let w = rr.width.saturating_sub(1);
+        let selected = sel.is_some_and(|(a, b)| (a..=b).contains(&(scroll + vi)));
+        if selected {
+            bg(buf, Rect { width: rr.width.saturating_sub(1), ..rr }, th.sel_bg);
+        }
         match l.kind {
             OutKind::Ok | OutKind::Failed | OutKind::Background => {
                 let (icon, cmd_style) = match l.kind {
@@ -1546,7 +1601,7 @@ fn draw_output(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
                     OutKind::Failed => bold(th.red),
                     _ => fg(th.faint),
                 };
-                if l.kind == OutKind::Failed {
+                if l.kind == OutKind::Failed && !selected {
                     bg(buf, rr, th.diff_del_bg);
                 }
                 let mut x = rr.x + 1;
@@ -1569,6 +1624,7 @@ fn draw_output(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
         }
     }
     app.out.scroll = scroll;
+    app.hits.push((Rect { width: inner.width.saturating_sub(1), ..inner }, Hit::OutputBody));
     scrollbar(buf, inner, app.out.lines.len(), scroll, th);
 }
 
@@ -1581,6 +1637,7 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let (mode, mc) = match app.mode {
         Mode::Normal => (" NORMAL ", th.mode_normal),
         Mode::Resize => (" RESIZE ", th.mode_resize),
+        Mode::Pane => (" PANE ", th.accent),
     };
     let mut x = r.x;
     x += put(buf, x, r.y, r.width, mode, Style::new().fg(th.bg).bg(mc).add_modifier(Modifier::BOLD));
@@ -1598,39 +1655,57 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
         for (n, label) in [(1u8, "Repos"), (2, "Source"), (3, "Graph"), (4, four), (5, "Output")] {
             let sx = x;
             x += put(buf, x, r.y, 1, &n.to_string(), bold(th.fg));
-            let st = if n == cur { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim) };
+            let pane = match n {
+                1 => Pane::Repos,
+                2 => Pane::Scm,
+                3 => Pane::Graph,
+                _ => Pane::Diff,
+            };
+            let st = if n == cur {
+                Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD)
+            } else if !app.visible(pane) {
+                // Hidden: pressing the number brings it back.
+                Style::new().fg(th.faint).bg(th.sel_dim).add_modifier(Modifier::CROSSED_OUT)
+            } else {
+                Style::new().fg(th.fg).bg(th.sel_dim)
+            };
             x += put(buf, x, r.y, 9, &format!("{label:<8}"), st);
             app.hits.push((Rect { x: sx, y: r.y, width: x - sx, height: 1 }, Hit::Section(n)));
         }
         x += 1;
     }
-    let hints: Vec<(&str, &str)> = match (app.mode, app.editing) {
-        (Mode::Resize, _) if app.focus == Pane::Graph => vec![("hjkl", "Border"), ("+ -", "Grow"), ("c", COL_NAMES[app.col_target]), ("< >", "Width"), ("0", "Reset cols"), ("Esc", "Done")],
-        (Mode::Resize, _) => vec![("←↓↑→ hjkl", "Move border"), ("+ -", "Grow/Shrink"), ("Tab", "Pane"), ("c", "Graph columns"), ("Esc", "Done")],
-        (_, Editing::Message) => vec![("Ctrl+Enter", "Commit"), ("Enter", "New line"), ("Esc", "Done"), ("Alt+hjkl", "Focus")],
-        (_, Editing::Find) => vec![("Enter", "Next"), ("↑", "Prev"), ("Esc", "Close")],
-        _ if app.editor_focused() && app.editor.as_ref().is_some_and(|e| e.readonly()) => {
-            let mut v = vec![("Alt+N/P", "Next/Prev change")];
-            if app.editor.as_ref().is_some_and(|e| !crate::app::hunk_actions(e).is_empty()) {
-                v.push(("Alt+U", "Unstage change"));
+    // Like zellij: in normal mode only the modes and a few entries; a mode
+    // shows its own keys. Pane actions live in the menu (m / F9), all keys in F1.
+    use crate::app::BarAct as B;
+    let modes = [("Ctrl+p", "Pane", Some(B::PaneMode)), ("Ctrl+n", "Resize", Some(B::ResizeMode))];
+    let mut hints: Vec<(&str, &str, Option<B>)> = vec![];
+    match (app.mode, app.editing) {
+        (Mode::Pane, _) => hints.extend([
+            ("1-4", "Show/Hide", None),
+            ("b", if app.beside { "Changes below" } else { "Changes beside" }, Some(B::Beside)),
+            ("s", "Side bar", Some(B::SideBar)),
+            ("z", "Zoom", Some(B::Zoom)),
+            ("hjkl", "Focus", None),
+            ("r", "Reset", Some(B::ResetLayout)),
+            ("Esc", "Done", Some(B::Done)),
+        ]),
+        (Mode::Resize, _) if app.focus == Pane::Graph => hints.extend([("hjkl", "Border", None), ("+ -", "Grow", None), ("c", COL_NAMES[app.col_target], None), ("< >", "Width", None), ("Esc", "Done", Some(B::Done))]),
+        (Mode::Resize, _) => hints.extend([("hjkl", "Move border", None), ("+ -", "Grow/Shrink", None), ("Tab", "Pane", None), ("c", "Graph columns", None), ("Esc", "Done", Some(B::Done))]),
+        (_, Editing::Message) => hints.extend([("Ctrl+Enter", "Commit", None), ("Esc", "Done", None)]),
+        (_, Editing::Find) => hints.extend([("Enter", "Next", None), ("↑", "Prev", None), ("Esc", "Close", None)]),
+        _ if app.editor_focused() => {
+            if app.editor.as_ref().is_some_and(|e| !e.readonly()) {
+                hints.push(("Ctrl+S", "Save", Some(B::Save)));
             }
-            v.extend([("e", "Edit working copy"), ("Alt+C", "Collapse"), ("x", "Patch"), ("/", "Find"), ("F9", "Menu"), ("Esc", "Back")]);
-            v
+            hints.push(("F9", "Menu", Some(B::Menu)));
+            hints.extend(modes);
         }
-        _ if app.editor_focused() => vec![("Ctrl+S", "Save"), ("Alt+N/P", "Next/Prev change"), ("Alt+S", "Stage change"), ("Alt+R", "Revert change"), ("Alt+C", "Collapse"), ("Ctrl+Z/Y", "Undo/Redo"), ("Ctrl+F", "Find"), ("F9", "Menu"), ("Esc", "Back")],
         _ => {
-            let mut v = vec![];
-            match app.focus {
-                Pane::Scm => v.extend([("Space", "Stage"), ("Enter", "Open"), ("d", "Discard"), ("i", "Message"), ("c", "Commit"), ("v", if app.tree_view { "List" } else { "Tree" })]),
-                Pane::Graph => v.extend([("Enter", "Details"), ("J/K", "Files"), ("m", "Actions"), ("/", "Find")]),
-                Pane::Repos => v.extend([("j/k", "Switch"), ("m", "Actions"), ("a", "Add")]),
-                Pane::Diff if app.bottom == Bottom::Output => v.extend([("j/k", "Scroll"), ("G", "Follow"), ("v", "Background"), ("x", "Clear")]),
-                Pane::Diff => v.extend([("x", "File view"), ("j/k", "Scroll"), ("{ }", "Hunk")]),
-            }
-            v.extend([("[ ]", "Repo"), ("Ctrl+n", "Resize"), ("z", "Zoom"), ("F1", "Help"), ("q", "Quit")]);
-            v
+            hints.push(("m", "Menu", Some(B::Menu)));
+            hints.extend(modes);
+            hints.extend([("F1", "Help", Some(B::Help)), ("q", "Quit", Some(B::Quit))]);
         }
-    };
+    }
     // Right side first so hints get truncated, not the message.
     let mut right_w = 0;
     let msg: Option<(String, Style)> = if let Some(t) = &app.toast {
@@ -1657,13 +1732,18 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
         }
     }
     let limit = r.right().saturating_sub(right_w + 1);
-    for (k, l) in hints {
+    for (k, l, act) in hints {
         let need = (k.width() + l.width() + 4) as u16;
         if x + need > limit {
             break;
         }
-        x += put(buf, x, r.y, need, &format!(" {k} "), Style::new().fg(th.fg).bg(th.sel_dim).add_modifier(Modifier::BOLD));
-        x += put(buf, x, r.y, need, &format!(" {l} "), fg(th.dim));
+        let rect = Rect { x, y: r.y, width: need, height: 1 };
+        let hov = act.is_some() && hovered(app, rect);
+        x += put(buf, x, r.y, need, &format!(" {k} "), Style::new().fg(th.fg).bg(if hov { th.hover } else { th.sel_dim }).add_modifier(Modifier::BOLD));
+        x += put(buf, x, r.y, need, &format!(" {l} "), if hov { Style::new().fg(th.fg).bg(th.hover) } else { fg(th.dim) });
+        if let Some(a) = act {
+            app.hits.push((rect, Hit::Bar(a)));
+        }
     }
 }
 
@@ -1860,6 +1940,8 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("1-5  (Alt+1-5 anywhere)", "Jump: Repos Source Graph Changes Output"),
             ("Tab / Shift+Tab", "Cycle pane focus"),
             ("Alt+h/j/k/l, Alt+arrows", "Move focus (zellij style)"),
+            ("Ctrl+p", "Pane mode: show/hide panes, Changes beside/below"),
+            ("Ctrl+b", "Show / hide the side bar (Repos + Source)"),
             ("Ctrl+n", "Resize mode: hjkl/arrows move borders, +/- grow"),
             ("Alt+= / Alt+-", "Grow / shrink focused pane"),
             ("Alt+f, z", "Toggle fullscreen pane"),
@@ -1917,40 +1999,65 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("double-click label", "Checkout branch"),
         ]),
         ("Changes", &[("e / Enter", "Edit the file at this line"), ("j/k  { }", "Scroll / previous, next hunk")]),
+        ("Output", &[("drag / double-click", "Select lines / a command and its output (copies)"), ("y, Ctrl+c", "Copy the selection"), ("m", "Menu: copy last command, copy all, background, clear")]),
+        ("Pane (Ctrl+p)", &[("1-4", "Show / hide a pane"), ("b  s", "Changes beside or below the graph / side bar"), ("z  r", "Zoom / reset layout"), ("hjkl", "Move focus")]),
         ("Resize (Ctrl+n)", &[("hjkl / arrows, + -", "Move borders, grow / shrink pane"), ("c  < >  0", "Graph column: pick, narrow / widen, reset")]),
         ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll")]),
     ];
     // Two columns when there is room: Global on the left, the rest on the right.
     let two = area.width >= 130;
-    let col_lines = |secs: &[(&str, &[(&str, &str)])]| secs.iter().map(|(_, v)| v.len() + 2).sum::<usize>();
-    let (left, right): (&[_], &[_]) = if two { (&sections[..2], &sections[2..]) } else { (sections, &[]) };
-    let lines = col_lines(left).max(col_lines(right));
+    let sec_lines = |(_, v): &(&str, &[(&str, &str)])| v.len() + 2;
+    // Two columns: split where both columns are closest in length.
+    let split = if two {
+        let total: usize = sections.iter().map(sec_lines).sum();
+        let mut acc = 0;
+        let mut best = (usize::MAX, 1);
+        for k in 1..sections.len() {
+            acc += sec_lines(&sections[k - 1]);
+            let longest = acc.max(total - acc);
+            if longest < best.0 {
+                best = (longest, k);
+            }
+        }
+        best.1
+    } else {
+        sections.len()
+    };
+    let (left, right) = sections.split_at(split);
+    let col_lines = |secs: &[(&str, &[(&str, &str)])]| secs.iter().map(sec_lines).sum::<usize>().saturating_sub(1);
+    let lines = col_lines(left).max(col_lines(right)) as u16;
     let colw: u16 = if two { (area.width.saturating_sub(7) / 2).min(84) } else { 76 };
     let w = (if two { colw * 2 + 3 } else { colw + 2 }).min(area.width.saturating_sub(2));
-    let h = (lines as u16 + 2).min(area.height);
+    let h = (lines + 2).min(area.height);
     let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
     shadow_box(buf, r, th);
-    let inner = frame_box(buf, r, "anygit — Keyboard & Mouse", "any key to close", true, th);
+    let more = lines > h.saturating_sub(2);
+    let hint = if more { "j/k scroll · any other key closes" } else { "any key to close" };
+    let inner = frame_box(buf, r, "anygit — Keyboard & Mouse", hint, true, th);
     app.hits.push((r, Hit::Help));
+    app.help_scroll = app.help_scroll.min(lines.saturating_sub(inner.height));
+    let skip = app.help_scroll as i32;
     for (ci, secs) in [left, right].into_iter().enumerate() {
         let x0 = inner.x + ci as u16 * (colw + 1);
         let cw = if two { colw } else { inner.width };
-        let mut y = inner.y;
+        let mut row = -skip;
         for (title, items) in secs {
-            if y >= inner.bottom() {
-                break;
+            let at = |row: i32| (row >= 0 && row < inner.height as i32).then(|| inner.y + row as u16);
+            if let Some(y) = at(row) {
+                put(buf, x0 + 1, y, cw, title, bold(th.accent));
             }
-            put(buf, x0 + 1, y, cw, title, bold(th.accent));
-            y += 1;
+            row += 1;
             for (k, d) in *items {
-                if y >= inner.bottom() {
-                    break;
+                if let Some(y) = at(row) {
+                    put(buf, x0 + 2, y, 24, k, bold(th.fg));
+                    put_trunc(buf, x0 + 27, y, cw.saturating_sub(28), d, fg(th.dim));
                 }
-                put(buf, x0 + 2, y, 24, k, bold(th.fg));
-                put_trunc(buf, x0 + 27, y, cw.saturating_sub(28), d, fg(th.dim));
-                y += 1;
+                row += 1;
             }
-            y += 1;
+            row += 1;
         }
+    }
+    if more {
+        scrollbar(buf, inner, lines as usize, app.help_scroll as usize, th);
     }
 }
