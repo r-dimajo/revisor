@@ -473,6 +473,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.help {
         draw_help(app, buf, area, &th);
     }
+    if app.settings.is_some() {
+        draw_settings(app, buf, area, &th);
+    }
     if app.menu.is_some() {
         draw_menu(app, buf, area, &th);
     }
@@ -2871,6 +2874,14 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
             hints.extend([("F1", "Help", Some(B::Help)), ("q", "Quit", Some(B::Quit))]);
         }
     }
+    // Settings, always at the right: themes, icons, agent… without a key to know.
+    let tname = " ⚙ Settings ".to_string();
+    let tw = (tname.width() as u16).min(r.width / 4);
+    let trect = Rect { x: r.right().saturating_sub(tw), y: r.y, width: tw, height: 1 };
+    let tst = if hovered(app, trect) { Style::new().fg(th.on_accent).bg(th.accent) } else { Style::new().fg(th.dim).bg(th.sel_dim) };
+    put_trunc(buf, trect.x, r.y, tw, &tname, tst);
+    app.hits.push((trect, Hit::Theme));
+    let r = Rect { width: r.width.saturating_sub(tw + 1), ..r };
     // Right side first so hints get truncated, not the message.
     let mut right_w = 0;
     let msg: Option<(String, Style)> = if let Some(t) = &app.toast {
@@ -3099,6 +3110,56 @@ fn draw_dialog(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) -> Optio
     if !ok_focus && !cancel_focus { cursor } else { None }
 }
 
+/// The Settings panel: one row per setting with its value, and a warning
+/// under it when something would stop it from working.
+fn draw_settings(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
+    let sel = app.settings.unwrap_or(0);
+    let warns: Vec<Option<String>> = (0..crate::app::SETTINGS.len()).map(|i| app.setting_warning(i)).collect();
+    let rows = warns.iter().map(|w| 1 + w.is_some() as u16).sum::<u16>();
+    let w = area.width.saturating_sub(4).min(86);
+    let h = (rows + 5).min(area.height.saturating_sub(2));
+    let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height.saturating_sub(h)) / 3, width: w, height: h };
+    app.areas.settings = r;
+    shadow_box(buf, r, th);
+    frame_box(buf, r, "Settings", "", true, th);
+    app.hits.push((r, Hit::SettingsArea));
+    let inner = Rect { x: r.x + 2, width: r.width.saturating_sub(4), ..r };
+    let label_w = 22u16;
+    let mut y = r.y + 2;
+    for (i, name) in crate::app::SETTINGS.iter().enumerate() {
+        let hgt = 1 + warns[i].is_some() as u16;
+        if y + hgt > r.bottom().saturating_sub(2) {
+            break;
+        }
+        let row = Rect { x: r.x + 1, y, width: r.width.saturating_sub(2), height: hgt };
+        let on = i == sel;
+        let hov = hovered(app, row);
+        let bgc = if on { th.sel_bg } else if hov { th.hover } else { th.popup_bg };
+        fill(buf, row, Style::new().bg(bgc));
+        if on {
+            for k in 0..hgt {
+                put(buf, r.x + 1, y + k, 1, "▌", fg(th.accent));
+            }
+        }
+        put(buf, inner.x, y, label_w, name, Style::new().fg(th.fg).bg(bgc).add_modifier(Modifier::BOLD));
+        let val = app.setting_value(i);
+        put_trunc(buf, inner.x + label_w, y, inner.width.saturating_sub(label_w + 2), &val, Style::new().fg(th.accent).bg(bgc));
+        put(buf, inner.right().saturating_sub(1), y, 1, "›", Style::new().fg(th.dim).bg(bgc));
+        if let Some(wn) = &warns[i] {
+            put_trunc(buf, inner.x + label_w, y + 1, inner.width.saturating_sub(label_w), &format!("⚠ {wn}"), Style::new().fg(th.yellow).bg(bgc));
+        }
+        app.hits.push((row, Hit::Setting(i)));
+        y += hgt;
+    }
+    let path = crate::theme::config_dir().join("config.toml");
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut p = path.to_string_lossy().to_string();
+    if !home.is_empty() && p.starts_with(&home) {
+        p = format!("~{}", &p[home.len()..]);
+    }
+    put_trunc(buf, inner.x, r.bottom() - 2, inner.width, &p, fg(th.faint));
+}
+
 fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
     let sections: &[(&str, &[(&str, &str)])] = &[
         ("Global", &[
@@ -3115,6 +3176,7 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("R", "Refresh everything"),
             ("i", "Write commit message"),
             ("O", "Git OUTPUT panel (every git command, errors)"),
+            (",  or ⚙ Settings (status bar)", "Settings: theme, icons, agent, editor, updates"),
             ("T / I", "Color theme / file icon theme (live preview)"),
             ("U", "Check for updates / update revisor"),
             ("v", "File lists: tree or list"),

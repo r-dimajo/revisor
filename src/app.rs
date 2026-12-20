@@ -256,6 +256,11 @@ pub enum Hit {
     EditorHunk(HunkAct),
     /// "Update available" badge in the status bar.
     Update,
+    /// The theme button at the right of the status bar.
+    Theme,
+    /// A row of the Settings panel.
+    Setting(usize),
+    SettingsArea,
     /// A key hint in the bottom bar.
     Bar(BarAct),
     /// Text of the OUTPUT panel (select lines with the mouse).
@@ -439,6 +444,8 @@ impl Repo {
 #[derive(Default, Clone, Copy)]
 pub struct Areas {
     pub main: Rect,
+    /// The Settings panel, when open.
+    pub settings: Rect,
     /// Group rectangle of each view on screen (empty when not shown), by `View::number() - 1`.
     pub views: [Rect; crate::dock::VIEWS.len()],
     pub repos: Rect,
@@ -484,6 +491,8 @@ pub struct Toast {
     pub text: String,
     pub error: bool,
     pub at: Instant,
+    /// How long it stays.
+    pub secs: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -561,6 +570,8 @@ pub struct App {
     pub menu: Option<Menu>,
     pub dialog: Option<Dialog>,
     pub help: bool,
+    /// The Settings panel, open, with its selected row.
+    pub settings: Option<usize>,
     pub diff: DiffView,
     pub toast: Option<Toast>,
     pub foreground: Option<Foreground>,
@@ -700,6 +711,7 @@ impl App {
             menu: None,
             dialog: None,
             help: false,
+            settings: None,
             diff: DiffView { title: String::new(), repo: None, target: None, lines: vec![], scroll: 0, hscroll: 0, generation: 0, loading: false, error: None },
             toast: None,
             foreground: None,
@@ -739,6 +751,11 @@ impl App {
             restart: false,
         };
         app.load_layout();
+        // The first start: where things are, once.
+        if crate::theme::config_get("welcomed").is_none() {
+            crate::theme::config_set("welcomed", toml::Value::Boolean(true));
+            app.toast_long("Welcome! F1 lists the keys · m opens a menu · , or ⚙ Settings for theme, icons, agent", 20);
+        }
         for p in paths {
             app.add_repo(p);
         }
@@ -781,7 +798,13 @@ impl App {
     }
 
     pub fn toast(&mut self, text: impl Into<String>, error: bool) {
-        self.toast = Some(Toast { text: text.into(), error, at: Instant::now() });
+        self.toast = Some(Toast { text: text.into(), error, at: Instant::now(), secs: if error { 8 } else { 4 } });
+        self.dirty = true;
+    }
+
+    /// A message that stays a while (a tip worth reading).
+    pub fn toast_long(&mut self, text: impl Into<String>, secs: u64) {
+        self.toast = Some(Toast { text: text.into(), error: false, at: Instant::now(), secs });
         self.dirty = true;
     }
 
@@ -806,7 +829,7 @@ impl App {
             }
         }
         if let Some(t) = &self.toast {
-            if now - t.at > Duration::from_secs(if t.error { 8 } else { 4 }) {
+            if now - t.at > Duration::from_secs(t.secs) {
                 self.toast = None;
                 self.dirty = true;
             }
@@ -2616,6 +2639,17 @@ impl App {
         if self.menu.is_some() {
             return self.menu_key(k);
         }
+        if let Some(sel) = self.settings {
+            let n = SETTINGS.len();
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char(',') => self.settings = None,
+                KeyCode::Up | KeyCode::Char('k') => self.settings = Some((sel + n - 1) % n),
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.settings = Some((sel + 1) % n),
+                KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right | KeyCode::Char('l') => self.setting_activate(sel),
+                _ => {}
+            }
+            return;
+        }
         if self.help {
             // Scroll keys move the help, anything else closes it.
             let page = self.areas.main.height.saturating_sub(4) as i32;
@@ -2792,6 +2826,7 @@ impl App {
                 }
             }
             KeyCode::Char('T') => self.theme_menu(self.areas.main.x + 2, self.areas.main.y + 1),
+            KeyCode::Char(',') => self.open_settings(),
             KeyCode::Char('U') => match self.update {
                 Some(_) => self.update_dialog(),
                 None => {
@@ -3883,6 +3918,17 @@ impl App {
             self.help = false;
             return;
         }
+        if self.settings.is_some() {
+            match hit {
+                Some(Hit::Setting(i)) => {
+                    self.settings = Some(i);
+                    self.setting_activate(i);
+                }
+                Some(Hit::SettingsArea) => {}
+                _ => self.settings = None,
+            }
+            return;
+        }
         if let Some(p) = self.pane_of(x, y) {
             self.set_focus(p);
         }
@@ -4115,6 +4161,8 @@ impl App {
             Hit::EditorPatch => self.toggle_patch_view(),
             Hit::EditorHunk(a) => self.editor_hunk_action(a),
             Hit::Update => self.update_dialog(),
+            Hit::Theme => self.open_settings(),
+            Hit::Setting(_) | Hit::SettingsArea => {}
             Hit::Bar(a) => self.bar_action(a),
             Hit::OutputBody => self.output_mouse(y, false, dbl),
             _ => {}
@@ -4192,6 +4240,105 @@ impl App {
                 r.view.sel_id = Some(r.nodes[i].id.clone());
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+/// The rows of the Settings panel.
+pub const SETTINGS: [&str; 6] = ["Color theme", "File icons", "Coding agent", "Commit message rules", "External editor", "Check for updates"];
+
+impl App {
+    pub fn open_settings(&mut self) {
+        self.menu = None;
+        self.help = false;
+        self.settings = Some(self.settings.unwrap_or(0));
+    }
+
+    /// What a Settings row shows on the right.
+    pub fn setting_value(&self, i: usize) -> String {
+        match i {
+            0 => crate::theme::current_name(),
+            1 => format!("{}   {}", crate::icons::style(), crate::icons::sample(crate::icons::style())),
+            2 => self.configured_agent().map(|a| a.name).unwrap_or_else(|| "none yet".into()),
+            3 => {
+                let r = Self::commit_instructions();
+                if r.is_empty() { "none".into() } else { r.lines().next().unwrap_or("").to_string() }
+            }
+            4 => Self::external_editor(),
+            5 => if matches!(crate::theme::config_get("check_updates"), Some(toml::Value::Boolean(false))) { "☐ off".into() } else { "☑ on".into() },
+            _ => String::new(),
+        }
+    }
+
+    /// What can stop a setting from working, shown under it.
+    pub fn setting_warning(&self, i: usize) -> Option<String> {
+        match i {
+            1 if matches!(crate::icons::style(), "seti" | "material" | "codicons") => {
+                Some("needs a Nerd Font in your terminal: squares or ? mean it is missing (nerdfonts.com)".into())
+            }
+            2 => {
+                let a = self.configured_agent()?;
+                crate::sessions::resolve(&a.command).is_none().then(|| format!("{} is not on your PATH", a.name))
+            }
+            4 => {
+                let ed = Self::external_editor();
+                let cmd = ed.split_whitespace().next()?.to_string();
+                crate::sessions::find_program(&cmd).is_none().then(|| format!("`{cmd}` is not on your PATH"))
+            }
+            _ => None,
+        }
+    }
+
+    /// Screen row of Settings row `i` (rows with a warning take two).
+    pub fn setting_y(&self, i: usize) -> u16 {
+        self.areas.settings.y + 2 + (0..i).map(|j| 1 + self.setting_warning(j).is_some() as u16).sum::<u16>()
+    }
+
+    /// Where a menu opened from Settings row `i` goes: under the row.
+    fn setting_at(&self, i: usize) -> (u16, u16) {
+        (self.areas.settings.x + 24, self.setting_y(i) + 1)
+    }
+
+    pub fn setting_activate(&mut self, i: usize) {
+        let (x, y) = self.setting_at(i);
+        match i {
+            0 => self.theme_menu(x, y),
+            1 => self.icon_menu(x, y),
+            2 => {
+                self.settings = None;
+                self.change_agent();
+            }
+            3 => self.commit_instructions_dialog(),
+            4 => {
+                let cur = crate::theme::config_get("editor").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                let d = Dialog::new("External editor", "The program that opens files outside revisor (o on a file). Empty: $VISUAL, then $EDITOR, then the default.")
+                    .text("Command", &cur, "micro, nano, code --wait, vim…")
+                    .ok("Save", |app, d| {
+                        let v = d.get_text(0).trim().to_string();
+                        crate::theme::config_set("editor", toml::Value::String(v));
+                        app.toast(format!("External editor: {}", Self::external_editor()), false);
+                    });
+                self.dialog = Some(d);
+            }
+            5 => {
+                let on = !matches!(crate::theme::config_get("check_updates"), Some(toml::Value::Boolean(false)));
+                crate::theme::config_set("check_updates", toml::Value::Boolean(!on));
+            }
+            _ => {}
+        }
+    }
+
+    /// The external editor command in effect.
+    pub fn external_editor() -> String {
+        crate::theme::config_get("editor")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .or_else(|| std::env::var("VISUAL").ok())
+            .or_else(|| std::env::var("EDITOR").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| crate::editor::DEFAULT_EXTERNAL.into())
     }
 }
 
@@ -5954,6 +6101,8 @@ impl App {
         items.push(MenuItem { hint: "Ctrl+B".into(), ..item("Toggle Side Bar", |app| app.toggle_sidebar()) });
         items.push(MenuItem { hint: "z".into(), ..item("Zoom the Focused View", |app| app.toggle_max()) });
         items.push(item("Reset Layout", |app| app.reset_layout()));
+        items.push(MenuItem::sep());
+        items.push(MenuItem { hint: ",".into(), ..item("Settings…", |app| app.open_settings()) });
         self.menu = Some(Menu::new(x, y, items).titled("View · drag a tab to move it"));
     }
 }

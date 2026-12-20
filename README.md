@@ -1,8 +1,8 @@
 # revisor
 
-**Review what your coding agent wrote, across all your repositories, from the terminal.**
+**One terminal workspace to review everything: your agent's changes and your team's pull requests, across all your repositories.**
 
-![revisor: a change under review, then a pull request: its thread opens under the line, gets a reply and is resolved](docs/demo.gif)
+![revisor: repositories, files, a terminal and a diff side by side; a change marked reviewed, a search, a pull request thread answered and resolved under its line, then a new theme from Settings](docs/demo.gif)
 
 Agents write code faster than we can read it. **The hard part is no longer writing, it is
 checking: what changed, where, and is it right.** IDEs are built for typing code, and git
@@ -27,7 +27,8 @@ line where you read it, but for real editing you keep your own editor.
   Each thread sits under its line in the diff: read it, reply,
   resolve, or start one on the lines you selected. Approve or request changes.
 - **The rest you need around it.** Git Graph, file tree, search, terminals, a layout
-  you arrange by dragging, 23 themes.
+  you arrange by dragging, 23 themes. Settings (`,` or ⚙ in the status bar) has them
+  all, with a live preview, next to icons, agent and editor.
 
 ## Lightweight
 

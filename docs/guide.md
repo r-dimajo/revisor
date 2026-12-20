@@ -220,7 +220,11 @@ fg = "#e8e3f5"
 accent = "#ff2a6d"
 ```
 
-`revisor theme-install FILE` adds one, `revisor theme-export NAME` prints one. Settings
+**Settings** (`,`, or ⚙ Settings at the right of the status bar) gathers the theme,
+the file icons, the coding agent, the commit message rules, the external editor and
+update checks, each with what it does.
+
+For themes, `revisor theme-install FILE` adds one, `revisor theme-export NAME` prints one. Settings
 live in `~/.config/revisor/config.toml` (`theme`, `icons`, `editor`, `check_updates`…).
 File icons start as colored dots, which work with any font; with a
 [Nerd Font](https://www.nerdfonts.com) in your terminal, press `I` for the Seti or
