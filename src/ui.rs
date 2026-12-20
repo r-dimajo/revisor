@@ -106,7 +106,7 @@ fn frame_box(buf: &mut Buffer, r: Rect, title: &str, right: &str, focused: bool,
 fn pane_box(app: &mut App, buf: &mut Buffer, r: Rect, suffix: &str, right: &str, th: &Theme) -> Rect {
     let inner = Rect { x: r.x + 1, y: r.y + 1, width: r.width.saturating_sub(2), height: r.height.saturating_sub(2) };
     let x = app.tabs_end;
-    let end = r.right().saturating_sub(6);
+    let end = r.right().saturating_sub(9);
     let mut rx = end;
     if !right.is_empty() {
         let rw = right.width() as u16 + 2;
@@ -119,6 +119,65 @@ fn pane_box(app: &mut App, buf: &mut Buffer, r: Rect, suffix: &str, right: &str,
         put_trunc(buf, x, r.y, rx.saturating_sub(x + 1), &format!("{suffix} "), fg(th.dim));
     }
     inner
+}
+
+/// A collapsed group: a framed line with its tabs (in a column of views), or a
+/// framed narrow column with their names written downwards (in a row). The
+/// whole strip lights up under the mouse; a click opens it.
+fn draw_collapsed(app: &mut App, buf: &mut Buffer, r: Rect, g: &crate::dock::Group, dir: crate::dock::Dir, th: &Theme) {
+    if r.width < 3 || r.height < 3 {
+        return;
+    }
+    let hot = hovered(app, r);
+    let focused = g.tabs.contains(&app.focus);
+    let inner = frame_box(buf, r, "", "", focused || hot, th);
+    if hot {
+        fill(buf, inner, Style::new().bg(th.hover).fg(th.fg));
+    }
+    // The whole strip opens the group on its active view; a name opens that one.
+    app.hits.push((r, Hit::Expand(g.id, None)));
+    let name_st = |app: &App, tr: Rect| {
+        if hovered(app, tr) { Style::new().fg(th.accent).add_modifier(Modifier::BOLD) } else if hot { Style::new().fg(th.fg).add_modifier(Modifier::BOLD) } else { fg(th.dim) }
+    };
+    if dir == crate::dock::Dir::Col {
+        let y = inner.y;
+        let mut x = inner.x;
+        x += put(buf, x, y, 2, "▸ ", fg(if hot { th.accent } else { th.dim }));
+        for v in &g.tabs {
+            let label = format!(" {} {} ", v.number(), v.title());
+            let room = inner.right().saturating_sub(x + 3);
+            if room < 4 {
+                break;
+            }
+            let w = (label.width() as u16).min(room);
+            let tr = Rect { x, y, width: w, height: 1 };
+            put(buf, x, y, w, &label, name_st(app, tr));
+            app.hits.push((tr, Hit::Expand(g.id, Some(*v))));
+            x += w + 1;
+        }
+        put(buf, inner.right().saturating_sub(2), y, 1, "▢", fg(if hot { th.accent } else { th.dim }));
+    } else {
+        let x = inner.x;
+        let mut y = inner.y;
+        put(buf, x, y, 1, "▸", fg(if hot { th.accent } else { th.dim }));
+        y += 2;
+        for v in &g.tabs {
+            if y >= inner.bottom() {
+                break;
+            }
+            // Its number, then its name downwards.
+            let text: Vec<String> = std::iter::once(v.number().to_string()).chain(v.title().chars().map(|c| if c == ' ' { "·".to_string() } else { c.to_string() })).collect();
+            let n = (text.len() as u16).min(inner.bottom().saturating_sub(y));
+            let tr = Rect { x: r.x, y, width: r.width, height: n };
+            let st = name_st(app, tr);
+            for (k, ch) in text.iter().take(n as usize).enumerate() {
+                let s = if k == 0 { st.add_modifier(Modifier::BOLD) } else { st };
+                put(buf, x, y + k as u16, 1, ch, s);
+            }
+            app.hits.push((tr, Hit::Expand(g.id, Some(*v))));
+            y += n + 1;
+        }
+    }
 }
 
 /// Frame of a group with its tabs on the top border ("1 REPOSITORIES", or
@@ -175,13 +234,19 @@ fn group_frame(app: &mut App, buf: &mut Buffer, r: Rect, tabs: &[Pane], active: 
         }
     }
     app.tabs_end = x;
-    // × closes the active view (its number brings it back).
+    // × closes the active view (its number brings it back); _ folds the group.
     if r.width > 24 && app.maximized.is_none() {
         let cx = r.right().saturating_sub(4);
         let close = Rect { x: cx, y, width: 3, height: 1 };
         let st = if hovered(app, close) { Style::new().fg(th.fg).bg(th.hover).add_modifier(Modifier::BOLD) } else { fg(th.dim) };
         put(buf, cx, y, 3, " × ", st);
         app.hits.push((close, Hit::CloseView(active)));
+        if let Some(gid) = app.dock.group_of(active).map(|g| g.id) {
+            let fold = Rect { x: cx - 3, y, width: 3, height: 1 };
+            let st = if hovered(app, fold) { Style::new().fg(th.fg).bg(th.hover).add_modifier(Modifier::BOLD) } else { fg(th.dim) };
+            put(buf, fold.x, y, 3, " _ ", st);
+            app.hits.push((fold, Hit::Collapse(gid)));
+        }
     }
     inner
 }
@@ -267,7 +332,7 @@ fn compute_areas(app: &mut App, area: Rect) -> Areas {
     a.status = Rect { y: area.bottom().saturating_sub(1), height: 1, ..area };
     app.placed = match app.maximized.and_then(|m| app.dock.group_of(m).map(|g| g.id)) {
         // Zoom: the focused view's group fills the screen.
-        Some(g) => crate::dock::Placed { groups: vec![(g, main)], borders: vec![] },
+        Some(g) => crate::dock::Placed { groups: vec![(g, main)], borders: vec![], collapsed: vec![] },
         None => app.dock.place(main),
     };
     for (gid, r) in app.placed.groups.clone() {
@@ -318,6 +383,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     for (gid, r) in app.placed.groups.clone() {
         let Some(g) = app.dock.group(gid).cloned() else { continue };
+        if let Some(&(_, dir)) = app.placed.collapsed.iter().find(|(c, _)| *c == gid) {
+            draw_collapsed(app, buf, r, &g, dir, &th);
+            continue;
+        }
         if r.width < 4 || r.height < 2 {
             continue;
         }
@@ -532,6 +601,9 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
         for (k, l) in msg.lines.iter().skip(first).take(lines as usize).enumerate() {
             let skip: String = skip_cols(l, hs as usize);
             put(buf, input.x + 1, input.y + k as u16, input.width.saturating_sub(1), &skip, fg(th.fg));
+            if let Some(cols) = msg.selected_cols(first + k) {
+                paint_selection(buf, input.x + 1, input.y + k as u16, input.width.saturating_sub(1), l, hs as usize, cols, th);
+            }
         }
         if editing {
             cursor = Some((input.x + 1 + cx - hs, input.y + (msg.row - first) as u16));
@@ -539,7 +611,18 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
     }
     let msg_rect = Rect { x: input.x + 1, width: input.width.saturating_sub(1), ..input };
     areas.msg_box = msg_rect;
-    app.hits.push((boxr, Hit::MsgBox));
+    // "✦ Generate" on the box's top border: the agent writes the message.
+    if app.configured_agent().is_some() && boxr.width > 16 {
+        let label = if app.commit_gen == Some(repo.id) { " ✦ Generating… " } else { " ✦ Generate " };
+        let lw = label.width() as u16;
+        let br = Rect { x: boxr.right().saturating_sub(lw + 1), y: boxr.y, width: lw, height: 1 };
+        let st = if hovered(app, br) { Style::new().fg(th.fg).bg(th.hover).add_modifier(Modifier::BOLD) } else { fg(th.purple) };
+        put(buf, br.x, br.y, lw, label, st);
+        app.hits.push((boxr, Hit::MsgBox));
+        app.hits.push((br, Hit::AskCommitMsg));
+    } else {
+        app.hits.push((boxr, Hit::MsgBox));
+    }
     y += lines + 2;
 
     // Primary button + dropdown
@@ -1889,6 +1972,24 @@ fn draw_explorer(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option
     None
 }
 
+/// Highlight the selected chars `cols` of `line`, drawn at x with `hs` columns
+/// scrolled away. A selection past the line's end shows one cell (its newline).
+fn paint_selection(buf: &mut Buffer, x: u16, y: u16, w: u16, line: &str, hs: usize, cols: (usize, usize), th: &Theme) {
+    let width_to = |n: usize| -> usize { line.chars().take(n).map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)).sum() };
+    let len = line.chars().count();
+    let a = width_to(cols.0);
+    let b = width_to(cols.1.min(len)) + usize::from(cols.1 > len);
+    for cx in a.max(hs)..b {
+        let px = cx - hs;
+        if px >= w as usize {
+            break;
+        }
+        if let Some(cell) = buf.cell_mut((x + px as u16, y)) {
+            cell.set_bg(th.sel_bg);
+        }
+    }
+}
+
 /// A one-line input with a placeholder. Returns the cursor when `focused`.
 fn input_line(buf: &mut Buffer, r: Rect, edit: &crate::widgets::TextEdit, placeholder: &str, focused: bool, th: &Theme) -> Option<(u16, u16)> {
     fill(buf, r, Style::new().bg(th.input_bg).fg(th.fg));
@@ -1903,6 +2004,9 @@ fn input_line(buf: &mut Buffer, r: Rect, edit: &crate::widgets::TextEdit, placeh
     let cx = edit.cursor_x() as u16;
     let hs = (cx + 2).saturating_sub(r.width.saturating_sub(1));
     put(buf, r.x + 1, r.y, r.width.saturating_sub(1), &skip_cols(&txt, hs as usize), fg(th.fg));
+    if let Some(cols) = edit.selected_cols(0) {
+        paint_selection(buf, r.x + 1, r.y, r.width.saturating_sub(1), &txt, hs as usize, cols, th);
+    }
     focused.then_some((r.x + 1 + cx - hs, r.y))
 }
 
@@ -2089,7 +2193,7 @@ fn draw_search(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option<(
 /// A button on a pane's top border, left of its ×; returns false when it does not fit.
 fn border_button(app: &mut App, buf: &mut Buffer, r: Rect, label: &str, hit: Hit, th: &Theme) -> bool {
     let w = label.width() as u16 + 2;
-    let end = r.right().saturating_sub(6);
+    let end = r.right().saturating_sub(9);
     if app.tabs_end + w + 4 >= end {
         return false;
     }
@@ -2678,13 +2782,13 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
         ]),
         ("Editor (4), patch view", &[("e / Enter", "Edit the file at this line"), ("j/k  { }", "Scroll / previous, next hunk")]),
         ("Output", &[("drag / double-click", "Select lines / a command and its output (copies)"), ("y, Ctrl+c", "Copy the selection"), ("m", "Menu: copy last command, copy all, background, clear")]),
-        ("Files (6)", &[("w", "Whole workspace / active repository"), ("Enter / Space", "Open the file (Enter focuses it) or a folder"), ("h / l", "Close / open folder"), (".  -", "Reveal the open file / close all folders"), ("/", "Search")]),
+        ("Files (6)", &[("w", "Whole workspace / active repository"), ("right-click", "New, cut/copy/paste, rename, delete, copy path"), ("Enter / Space", "Open the file (Enter focuses it) or a folder"), ("h / l", "Close / open folder"), (".  -", "Reveal the open file / close all folders"), ("/", "Search")]),
         ("Search (7)", &[("type", "Search as you type in every repository"), ("Alt+C / W / R / A", "Match case / whole word / regex / all repos"), ("Tab", "Files to include (*.rs, src/**, !*.md)"), ("↓ Enter, n N", "Results, open / next, previous match"), ("v  -", "Tree or list / collapse or expand all")]),
         ("Editor tabs", &[("Ctrl+PgUp/PgDn, Alt+, Alt+.", "Previous / next file"), ("Ctrl+W, click ×", "Close the file"), ("italic tab", "Preview: the next file opened replaces it; edit it or double-click to keep it")]),
-        ("Terminal (8) · Agents (9)", &[("keys go to the program", "Alt+1-9 or Alt+hjkl leave it"), ("Alt+N  Alt+W", "Terminal: new shell / close it"), ("Alt+,  Alt+.", "Terminal: previous / next shell"), ("Ctrl+click", "Open a file:line or URL from the output"), ("right-click Agents", "Restart / change the agent"), ("Shift+PgUp/PgDn, wheel", "Scroll back")]),
+        ("Terminal (8) · Agents (9)", &[("keys go to the program", "Alt+1-9 or Alt+hjkl leave it"), ("Alt+N  Alt+W", "Terminal: new shell / close it"), ("Alt+,  Alt+.", "Terminal: previous / next shell"), ("Ctrl+click", "Open a file:line or URL from the output"), ("Alt+A in the Editor", "Comment the selected lines for the agent"), ("right-click Agents", "Restart / change the agent, connect it to revisor (MCP)"), ("✦ Generate on the commit box", "The agent writes the commit message (right-click: its rules)"), ("Shift+PgUp/PgDn, wheel", "Scroll back")]),
         ("Pane (Ctrl+p)", &[("1-9  x", "Show / hide a view / close the focused one"), ("HJKL", "Move the focused view to that side"), ("s  z  r", "Side bar / zoom / reset layout"), ("hjkl", "Move focus")]),
         ("Resize (Ctrl+n)", &[("hjkl / arrows, + -", "Move borders, grow / shrink pane"), ("c  < >  0", "Graph column: pick, narrow / widen, reset")]),
-        ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag a tab", "Move a view: onto tabs, a side, or a screen edge"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll")]),
+        ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag a tab", "Move a view: onto tabs, a side, or a screen edge"), ("_ on a border", "Fold the group in place (click it to open)"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll")]),
     ];
     // Two columns when there is room: Global on the left, the rest on the right.
     let two = area.width >= 130;

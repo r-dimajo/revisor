@@ -52,11 +52,22 @@ pub fn lang_name(s: Option<&SyntaxReference>) -> &str {
 pub struct Highlighter {
     ps: ParseState,
     stack: ScopeStack,
+    /// A programming language: names the grammar left plain get a color by
+    /// their shape (see `refine`).
+    code: bool,
 }
+
+/// Languages that are text or data, not code: no guessing there.
+const NOT_CODE: &[&str] = &[
+    "Plain Text", "Markdown", "MultiMarkdown", "YAML", "JSON", "TOML", "Diff", "Git Commit", "Git Config", "Git Ignore", "Git Attributes",
+    "reStructuredText", "HTML", "XML", "CSV", "TSV", "LaTeX", "TeX", "AsciiDoc", "Org Mode", "INI", "Java Properties", "Makefile", "SQL",
+    "CSS", "SCSS", "Sass", "LESS", "Dockerfile", "CMake", "Bourne Again Shell (bash)", "Fish", "PowerShell", "Batch File", "Requirements.txt",
+];
 
 impl Highlighter {
     pub fn new(syntax: &SyntaxReference) -> Self {
-        Highlighter { ps: ParseState::new(syntax), stack: ScopeStack::new() }
+        let code = !NOT_CODE.contains(&syntax.name.as_str());
+        Highlighter { ps: ParseState::new(syntax), stack: ScopeStack::new(), code }
     }
 
     /// Highlight the next line (without its newline).
@@ -86,8 +97,62 @@ impl Highlighter {
         if start < text.len() {
             push(&mut out, start, cur);
         }
-        out
+        if self.code { refine(text, &out) } else { out }
     }
+}
+
+/// Many grammars leave calls, type names and constants uncolored where an IDE
+/// colors them (with its language server). Give the names they left plain a
+/// color by their shape: `name(` a function, `Name` a type, `NAME` a constant,
+/// `.name` a property.
+pub fn refine(text: &str, spans: &Spans) -> Spans {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut toks = vec![Tok::Plain; n];
+    for (k, &(s, t)) in spans.iter().enumerate() {
+        let e = spans.get(k + 1).map(|x| x.0 as usize).unwrap_or(n).min(n);
+        for x in &mut toks[(s as usize).min(n)..e] {
+            *x = t;
+        }
+    }
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    while i < n {
+        if !(b[i].is_ascii_alphabetic() || b[i] == b'_') || (i > 0 && word(b[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < n && word(b[i]) {
+            i += 1;
+        }
+        let t = toks[s];
+        if !matches!(t, Tok::Plain | Tok::Variable) || toks[s..i].iter().any(|x| *x != t) {
+            continue;
+        }
+        let w = &text[s..i];
+        let letters = w.bytes().filter(|c| c.is_ascii_alphabetic());
+        let upper = w.len() >= 2 && w.bytes().any(|c| c.is_ascii_uppercase()) && !w.bytes().any(|c| c.is_ascii_lowercase());
+        let new = if b.get(i) == Some(&b'(') {
+            Tok::Function
+        } else if upper && letters.count() >= 2 {
+            Tok::Constant
+        } else if w.as_bytes()[0].is_ascii_uppercase() && w.bytes().any(|c| c.is_ascii_lowercase()) {
+            Tok::Type
+        } else if t == Tok::Plain && s > 0 && b[s - 1] == b'.' && !(s > 1 && b[s - 2] == b'.') {
+            Tok::Property
+        } else {
+            continue;
+        };
+        for x in &mut toks[s..i] {
+            *x = new;
+        }
+    }
+    let mut out: Spans = Vec::new();
+    for (k, t) in toks.into_iter().enumerate() {
+        push(&mut out, k, t);
+    }
+    out
 }
 
 fn push(out: &mut Spans, start: usize, t: Tok) {
@@ -173,6 +238,32 @@ pub fn classify(s: &str) -> Option<Tok> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kinds(path: &str, line: &str) -> Vec<(String, Tok)> {
+        let mut h = Highlighter::new(detect(path, "").unwrap());
+        let spans = h.line(line);
+        spans.iter().enumerate().map(|(k, &(s, t))| (line[s as usize..spans.get(k + 1).map(|x| x.0 as usize).unwrap_or(line.len())].to_string(), t)).collect()
+    }
+
+    fn kind_of(path: &str, line: &str, word: &str) -> Tok {
+        kinds(path, line).into_iter().find(|(s, _)| s == word).map(|(_, t)| t).unwrap_or_else(|| panic!("{word} not a span of {:?}", kinds(path, line)))
+    }
+
+    #[test]
+    fn names_get_colors_by_shape() {
+        let l = "    let cfg = Config::load(path, MAX_RETRIES).unwrap_or_default();";
+        assert_eq!(kind_of("a.rs", l, "Config"), Tok::Type);
+        assert_eq!(kind_of("a.rs", l, "load"), Tok::Function);
+        assert_eq!(kind_of("a.rs", l, "MAX_RETRIES"), Tok::Constant);
+        assert_eq!(kind_of("a.rs", l, "unwrap_or_default"), Tok::Function);
+        let p = "    result = parse_args(sys.argv, DEFAULT_TIMEOUT)";
+        assert_eq!(kind_of("a.py", p, "parse_args"), Tok::Function);
+        assert_eq!(kind_of("a.py", p, "DEFAULT_TIMEOUT"), Tok::Constant);
+        let c = "  auto node = std::make_shared<Node>(name);";
+        assert_eq!(kind_of("a.cpp", c, "Node"), Tok::Type);
+        // Text is left alone.
+        assert!(kinds("a.md", "Call Foo (later) with NAME").iter().all(|(_, t)| *t == Tok::Plain));
+    }
 
     /// cargo test --release -- --ignored bench_highlight --nocapture
     #[test]

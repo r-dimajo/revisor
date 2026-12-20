@@ -5,6 +5,7 @@ mod dock;
 mod editor;
 mod explore;
 mod git;
+mod mcp;
 mod graph;
 mod review;
 mod icons;
@@ -91,6 +92,7 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
+            "mcp" if paths.is_empty() => std::process::exit(mcp::serve_stdio()),
             "update" if paths.is_empty() => {
                 let check_only = args.next().as_deref() == Some("--check");
                 std::process::exit(cli_update(check_only));
@@ -163,10 +165,22 @@ fn main() -> Result<()> {
         }
     }
 
+    // The agent's MCP server finds this revisor through its terminals' environment.
+    let bridge = mcp::listen();
+    if let Some((_, b)) = &bridge {
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::set_var("REVISOR_BRIDGE", b) };
+    }
     syntax::warm_up();
     let mut app = app::App::new(repos, root);
+    if let Some((listener, b)) = &bridge {
+        mcp::serve(listener.try_clone()?, b, app.sender());
+    }
     let mut terminal = setup_terminal();
     let res = run(&mut terminal, &mut app);
+    if let Some((_, b)) = &bridge {
+        mcp::unlisten(b);
+    }
     restore_terminal();
     if app.restart && res.is_ok() {
         if let Some(exe) = exe {

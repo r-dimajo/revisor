@@ -100,6 +100,50 @@ impl Terminal {
         self.scrolled = self.parser.screen().scrollback();
     }
 
+    /// A mouse event for a program that asked for the mouse (Claude Code does);
+    /// false when it did not. `button`: 0 left, 64/65 wheel up/down. `col` and
+    /// `row` count from 0 inside the screen.
+    pub fn mouse(&mut self, button: u8, col: u16, row: u16, release: bool, motion: bool) -> bool {
+        use vt100::{MouseProtocolEncoding as E, MouseProtocolMode as M};
+        let scr = self.parser.screen();
+        let mode = scr.mouse_protocol_mode();
+        if mode == M::None {
+            return false;
+        }
+        if (release && mode == M::Press) || (motion && !matches!(mode, M::ButtonMotion | M::AnyMotion)) {
+            return true;
+        }
+        let b = button + if motion { 32 } else { 0 };
+        let (cx, cy) = (col + 1, row + 1);
+        let seq = match scr.mouse_protocol_encoding() {
+            E::Sgr => format!("\x1b[<{b};{cx};{cy}{}", if release { 'm' } else { 'M' }).into_bytes(),
+            _ if cx > 222 || cy > 222 => return true,
+            _ => vec![0x1b, b'[', b'M', 32 + if release { 3 } else { b }, 32 + cx as u8, 32 + cy as u8],
+        };
+        self.write(&seq);
+        true
+    }
+
+    /// The mouse wheel: to the program when it asked for the mouse, as arrow
+    /// keys on the alternate screen (like other terminals), else the history.
+    pub fn wheel(&mut self, up: bool, col: u16, row: u16, lines: usize) {
+        if self.scrolled == 0 && self.mouse(if up { 64 } else { 65 }, col, row, false, false) {
+            return;
+        }
+        if self.scrolled == 0 && self.parser.screen().alternate_screen() {
+            let app = self.parser.screen().application_cursor();
+            let k: &[u8] = match (up, app) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            self.write(&k.repeat(lines));
+            return;
+        }
+        self.scroll(if up { lines as isize } else { -(lines as isize) });
+    }
+
     pub fn paste(&mut self, text: &str) {
         let bracketed = self.parser.screen().bracketed_paste();
         let mut s = String::new();

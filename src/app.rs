@@ -184,6 +184,12 @@ pub enum Hit {
     RepoRow(usize),
     AddRepo,
     MsgBox,
+    /// "_" on a group's border: fold it in place.
+    Collapse(u32),
+    /// A folded group: open it (on that view, if one was clicked).
+    Expand(u32, Option<Pane>),
+    /// "✦" in the commit message box: ask the agent to write the message.
+    AskCommitMsg,
     CommitBtn,
     CommitDrop,
     State(StateBtn),
@@ -292,6 +298,10 @@ pub enum Msg {
     EditorBase { repo: u64, path: String, generation: u64, base: Option<Vec<u8>>, src: Option<Vec<u8>> },
     UpdateCheck { manual: bool, result: Result<Option<crate::update::Release>, String> },
     UpdateDone(Result<PathBuf, String>),
+    /// A tool call of the agent's MCP server (`revisor mcp`).
+    Mcp(crate::mcp::Call),
+    /// A commit message the agent wrote in the background.
+    CommitMsg { repo: u64, result: Result<String, String> },
 }
 
 #[derive(Default)]
@@ -537,8 +547,17 @@ pub struct App {
     editor_back: Pane,
     /// Mouse drag selecting text in the editor.
     editor_drag: bool,
+    /// A click given to the program of a terminal (it asked for the mouse):
+    /// its view and the screen's origin, for the drag and the release.
+    term_press: Option<(Pane, u16, u16)>,
+    /// Selecting in the commit message with the mouse.
+    msg_drag: bool,
+    /// The repository whose commit message the agent is writing.
+    pub commit_gen: Option<u64>,
     /// Text copied or cut in the editor.
     clipboard: String,
+    /// A file or folder copied (false) or cut (true) in the Files view.
+    file_clip: Option<(PathBuf, bool)>,
     base_generation: u64,
     last_disk_check: Instant,
     /// A newer release found on GitHub.
@@ -634,7 +653,11 @@ impl App {
             ed_tab: 0,
             editor_back: Pane::Scm,
             editor_drag: false,
+            term_press: None,
+            msg_drag: false,
+            commit_gen: None,
             clipboard: String::new(),
+            file_clip: None,
             base_generation: 0,
             last_disk_check: Instant::now(),
             update: None,
@@ -863,6 +886,23 @@ impl App {
                         None => t.exited = true,
                     }
                 }
+            }
+            Msg::CommitMsg { repo, result } => {
+                self.commit_gen = None;
+                let Some(i) = self.idx(repo) else { return };
+                match result {
+                    Ok(m) => {
+                        let msg = &mut self.repos[i].scm.msg;
+                        msg.set_text(&m);
+                        (msg.row, msg.col) = (0, 0);
+                        self.toast(format!("Commit message written for {}", self.repos[i].name), false);
+                    }
+                    Err(e) => self.toast(e, true),
+                }
+            }
+            Msg::Mcp(call) => {
+                let r = self.mcp_call(&call.tool, &call.args);
+                let _ = call.reply.send(r);
             }
             Msg::Files { stamp, result } => {
                 self.explorer.loading = false;
@@ -2655,8 +2695,23 @@ impl App {
             }
             KeyCode::Enter if ctrl => self.commit(false, None),
             KeyCode::Char('s') if ctrl => self.commit(false, None),
-            KeyCode::Down if self.repo().map(|r| r.scm.msg.row + 1 >= r.scm.msg.lines.len()).unwrap_or(true) => {
+            KeyCode::Down if !k.modifiers.contains(KeyModifiers::SHIFT) && self.repo().map(|r| r.scm.msg.row + 1 >= r.scm.msg.lines.len()).unwrap_or(true) => {
                 self.editing = Editing::None;
+            }
+            KeyCode::Char(c @ ('c' | 'x')) if ctrl => {
+                let Some(r) = self.repo_mut() else { return };
+                let Some(text) = r.scm.msg.selected_text() else { return };
+                if c == 'x' {
+                    r.scm.msg.delete_selection();
+                }
+                crate::copy_to_clipboard(&text);
+                self.clipboard = text;
+            }
+            KeyCode::Char('v') if ctrl => {
+                let text = self.clipboard.clone();
+                if let Some(r) = self.repo_mut() {
+                    r.scm.msg.insert_str(&text);
+                }
             }
             _ => {
                 if let Some(r) = self.repo_mut() {
@@ -3459,6 +3514,15 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) if self.editor_drag => self.editor_mouse(x, y, true, false),
             MouseEventKind::Drag(MouseButton::Left) if self.out.dragging => self.output_mouse(y, true, false),
             MouseEventKind::Drag(MouseButton::Left) if self.tab_drag.is_some() => self.drag_tab(x, y),
+            MouseEventKind::Drag(MouseButton::Left) if self.term_press.is_some() => self.term_mouse(x, y, false, true),
+            MouseEventKind::Drag(MouseButton::Left) if self.msg_drag => {
+                let mb = self.areas.msg_box;
+                if let Some(r) = self.repo_mut() {
+                    let first = r.scm.msg.row.saturating_sub(mb.height.saturating_sub(1) as usize);
+                    let row = (y.clamp(mb.y, mb.bottom().saturating_sub(1)) - mb.y) as usize + first;
+                    r.scm.msg.drag(x.saturating_sub(mb.x) as usize, row);
+                }
+            }
             MouseEventKind::Drag(MouseButton::Left) => match self.drag {
                 Some(Split::Dock(b)) => self.dock.drag_border(&b, x, y),
                 Some(Split::Col(k)) => self.drag_column(k, x),
@@ -3466,6 +3530,11 @@ impl App {
             },
             MouseEventKind::Up(_) => {
                 self.editor_drag = false;
+                self.msg_drag = false;
+                if self.term_press.is_some() {
+                    self.term_mouse(x, y, true, false);
+                    self.term_press = None;
+                }
                 if std::mem::take(&mut self.out.dragging) && self.out.sel.is_some_and(|(a, b)| a != b) {
                     self.copy_output(None);
                 }
@@ -3484,11 +3553,28 @@ impl App {
         }
     }
 
+    /// Drag or release of a click given to a terminal's program.
+    fn term_mouse(&mut self, x: u16, y: u16, release: bool, motion: bool) {
+        let Some((p, ox, oy)) = self.term_press else { return };
+        let a = self.areas.of(p);
+        let (col, row) = (x.clamp(ox, a.right().saturating_sub(2)) - ox, y.clamp(oy, a.bottom().saturating_sub(2)) - oy);
+        if let Some(t) = self.sessions_mut(p).current_mut().and_then(|s| s.term.as_mut()) {
+            t.mouse(0, col, row, release, motion);
+        }
+    }
+
     fn scroll_at(&mut self, x: u16, y: u16, d: i32) {
         if self.menu.is_some() || self.dialog.is_some() {
             return;
         }
         let hit = self.hit_at(x, y);
+        // A terminal: to its program, or its history.
+        if let Some(Hit::TermText(p, ox, oy)) = hit {
+            if let Some(t) = self.sessions_mut(p).current_mut().and_then(|s| s.term.as_mut()) {
+                t.wheel(d < 0, x - ox, y - oy, d.unsigned_abs() as usize);
+            }
+            return;
+        }
         let detail_h = self.detail_height();
         let gl = self.areas.graph_list.height as usize;
         let sl = self.areas.scm_list.height as usize;
@@ -3592,13 +3678,30 @@ impl App {
             Hit::Section(n) => self.goto_section(n),
             Hit::RepoRow(i) => self.set_active(i),
             Hit::AddRepo => self.add_repo_dialog(),
+            Hit::AskCommitMsg => self.ask_commit_message(),
+            Hit::Collapse(gid) => self.toggle_collapse(gid),
+            Hit::Expand(gid, v) => {
+                self.toggle_collapse(gid);
+                if let Some(v) = v {
+                    self.dock.activate(v);
+                    self.set_focus(v);
+                } else if let Some(v) = self.dock.group(gid).map(|g| g.view()) {
+                    self.set_focus(v);
+                }
+            }
             Hit::MsgBox => {
                 self.editing = Editing::Message;
                 let mb = self.areas.msg_box;
                 if let Some(r) = self.repo_mut() {
                     let first = r.scm.msg.row.saturating_sub(mb.height.saturating_sub(1) as usize);
-                    r.scm.msg.click((x - mb.x) as usize, (y - mb.y) as usize + first);
+                    let pos = ((x.saturating_sub(mb.x)) as usize, (y.saturating_sub(mb.y)) as usize + first);
+                    if dbl {
+                        r.scm.msg.select_all();
+                    } else {
+                        r.scm.msg.click(pos.0, pos.1);
+                    }
                 }
+                self.msg_drag = !dbl;
             }
             Hit::CommitBtn => self.press_primary(),
             Hit::CommitDrop => self.commit_dropdown(x.saturating_sub(30), y + 1),
@@ -3742,6 +3845,10 @@ impl App {
                 self.set_focus(p);
                 if ctrl {
                     self.open_term_link(p, y - oy, x - ox);
+                } else if let Some(t) = self.sessions_mut(p).current_mut().and_then(|s| s.term.as_mut()) {
+                    if t.mouse(0, x - ox, y - oy, false, false) {
+                        self.term_press = Some((p, ox, oy));
+                    }
                 }
             }
             Hit::DetailDir(p) => self.toggle_detail_dir(&p),
@@ -3801,6 +3908,7 @@ impl App {
             return self.agent_menu(mx, my);
         }
         match self.hit_at(x, y) {
+            Some(Hit::AskCommitMsg) => self.commit_instructions_dialog(),
             Some(Hit::GraphHeader) | Some(Hit::Splitter(Split::Col(_))) => self.header_menu(mx, my),
             // The bottom bar and the pane borders: the View menu.
             Some(Hit::Section(_)) => self.view_menu(mx, y.saturating_sub(13)),
@@ -3809,6 +3917,11 @@ impl App {
                 self.set_active(i);
                 self.repo_menu(i, mx, my);
             }
+            Some(Hit::ExpRow(i)) => {
+                self.explorer.sel = i;
+                self.explorer_menu(Some(i), mx, my);
+            }
+            None | Some(Hit::Pane(Pane::Explorer)) if self.pane_of(x, y) == Some(Pane::Explorer) => self.explorer_menu(None, mx, my),
             Some(Hit::ScmRow(i)) | Some(Hit::ScmRowBtn(i, _)) => {
                 if let Some(row) = self.scm_rows().get(i).cloned() {
                     if let Some(r) = self.repo_mut() {
@@ -4725,6 +4838,16 @@ impl App {
                 }
                 app.ed_tab = 0;
             }
+            // Nothing open: no patch left behind either.
+            app.patch_view = false;
+            app.diff_generation += 1;
+            app.diff.generation = app.diff_generation;
+            app.diff.repo = None;
+            app.diff.target = None;
+            app.diff.lines.clear();
+            app.diff.title.clear();
+            app.diff.error = None;
+            app.diff.loading = false;
             app.set_focus(app.editor_back);
         }));
     }
@@ -4897,6 +5020,108 @@ impl App {
         }));
     }
 
+    /// "✦ Generate" in the commit box: the agent writes the commit message of the
+    /// active repository in the background, with its non-interactive mode (the
+    /// conversation in the Agents view is left alone). revisor gives it the diff.
+    pub fn ask_commit_message(&mut self) {
+        if self.commit_gen.is_some() {
+            return;
+        }
+        let Some(r) = self.repo() else { return };
+        let Some(agent) = self.configured_agent() else {
+            return self.toast("Choose your coding agent first (Alt+9)", true);
+        };
+        let Some(cmd) = crate::sessions::commit_command(&agent) else {
+            let msg = format!("revisor does not know how to run {} without its chat. Add its non-interactive command to its [[agents]] entry, e.g.\n\n  commit_command = \"mytool --print\"\n\n(the prompt goes to stdin, or in place of {{prompt}}).", agent.name);
+            self.dialog = Some(Dialog::new("No background mode", msg));
+            return;
+        };
+        let staged = r.status.as_ref().is_some_and(|st| !st.staged.is_empty());
+        if r.status.as_ref().is_some_and(|st| st.staged.is_empty() && st.unstaged.is_empty()) {
+            return self.toast("Nothing to commit", false);
+        }
+        let (id, path, name) = (r.id, r.path.clone(), agent.name.clone());
+        let rules = Self::commit_instructions();
+        let tx = self.tx.clone();
+        self.commit_gen = Some(id);
+        std::thread::spawn(move || {
+            let git = |args: &[&str]| crate::git::run(&path, args).unwrap_or_default();
+            let (what, mut diff) = if staged { ("staged changes", git(&["diff", "--cached", "--no-color", "--no-ext-diff"])) } else { ("uncommitted changes", git(&["diff", "HEAD", "--no-color", "--no-ext-diff"])) };
+            if !staged {
+                let new = git(&["ls-files", "--others", "--exclude-standard"]);
+                if !new.trim().is_empty() {
+                    diff.push_str(&format!("\nNew files:\n{new}"));
+                }
+            }
+            const MAX: usize = 60_000;
+            if diff.len() > MAX {
+                let cut = (0..=MAX).rev().find(|k| diff.is_char_boundary(*k)).unwrap_or(0);
+                diff.truncate(cut);
+                diff.push_str("\n[diff cut]");
+            }
+            let log = git(&["log", "--oneline", "-10", "--no-color"]);
+            let mut prompt = format!(
+                "Write a git commit message for these {what}. Reply with the commit message only: no explanation, no code fences. \
+                 Do not run tools or change files.\n\nRecent commits, for the style:\n{log}\n"
+            );
+            if !rules.is_empty() {
+                prompt.push_str(&format!("\nRules for the message, which win over the recent commits' style: {rules}\n"));
+            }
+            prompt.push_str(&format!("\nThe {what}:\n{diff}"));
+            let result = crate::sessions::run_prompt(&cmd, &path, &prompt, 180).map_err(|e| format!("{name}: {e}"));
+            let _ = tx.send(Msg::CommitMsg { repo: id, result });
+        });
+        self.toast(format!("{} is writing the commit message…", agent.name), false);
+    }
+
+    /// The user's fixed rules for commit messages written by the agent.
+    fn commit_instructions() -> String {
+        crate::theme::config_get("commit_instructions").and_then(|v| v.as_str().map(|s| s.trim().to_string())).unwrap_or_default()
+    }
+
+    /// Edit the rules the agent follows when it writes a commit message.
+    pub fn commit_instructions_dialog(&mut self) {
+        let cur = Self::commit_instructions();
+        let msg = "Sent to the agent with every ✦ Generate request, e.g. \"Conventional Commits, one line, no Co-Authored-By trailer\".";
+        self.dialog = Some(Dialog::new("Commit message rules", msg).text("Rules", &cur, "e.g. use Conventional Commits; one line only").ok("Save", |app, d| {
+            let text = d.get_text(0).trim().to_string();
+            crate::theme::config_set("commit_instructions", toml::Value::String(text.clone()));
+            app.toast(if text.is_empty() { "Commit message rules cleared".to_string() } else { "Commit message rules saved".to_string() }, false);
+        }));
+    }
+
+    /// A review comment on the selected lines (or the cursor line), added to the
+    /// agent's prompt as `path:12-15: comment`. It is not sent: write several,
+    /// then press Enter in the agent.
+    pub fn ask_agent(&mut self) {
+        let Some(e) = &self.editor else { return };
+        let Some(s) = self.agents.current().filter(|s| s.term.is_some() && !s.exited()) else {
+            return self.toast("Start your coding agent first (Alt+9)", true);
+        };
+        let agent = s.title.clone();
+        // Lines, 1-based; a selection ending at the start of a line stops before it.
+        let (a, b) = match e.selection() {
+            Some((s0, e0)) => (s0.0 + 1, if e0.1 == 0 && e0.0 > s0.0 { e0.0 } else { e0.0 + 1 }),
+            None => (e.row + 1, e.row + 1),
+        };
+        let abs = e.abs();
+        let rel = abs.strip_prefix(&s.dir).map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")).unwrap_or_else(|_| abs.to_string_lossy().into_owned());
+        let at = if a == b { format!("{rel}:{a}") } else { format!("{rel}:{a}-{b}") };
+        let title = format!("Comment for {agent}");
+        let msg = format!("{at}\n\nAdded to {agent}'s prompt, not sent: add more, then press Enter there.");
+        self.dialog = Some(Dialog::new(title, msg).text("Comment", "", "e.g. this ignores the timeout; use the config value").ok("Add to prompt", move |app, d| {
+            let text = d.get_text(0).trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            let Some(t) = app.agents.current_mut().and_then(|s| s.term.as_mut()) else { return };
+            // One comment per line of the prompt: a pasted newline does not submit.
+            let end = if t.parser.screen().bracketed_paste() { "\n" } else { " " };
+            t.paste(&format!("{at}: {text}{end}"));
+            app.toast(format!("Comment added to {agent}'s prompt"), false);
+        }));
+    }
+
     /// Open the working-tree version of the file shown (from a read-only view).
     fn edit_working_copy(&mut self) {
         let Some(e) = &self.editor else { return };
@@ -4949,6 +5174,7 @@ impl App {
         items.push(MenuItem { checked: Some(fold), ..hint(item("Collapse Unchanged Regions", |app| app.editor_toggle_fold()), "Alt+C") });
         items.push(hint(item("Show as Patch", |app| app.toggle_patch_view()), "Alt+X"));
         items.push(hint(item("Mark Reviewed, Next File", |app| app.editor_mark_reviewed()), "Alt+V"));
+        items.push(hint(item("Comment for the Agent…", |app| app.ask_agent()), "Alt+A"));
         items.push(MenuItem::sep());
         items.push(hint(item("Find…", |app| app.editor_open_find()), "Ctrl+F"));
         items.push(hint(item("Go to Line…", |app| app.goto_line_dialog()), "Ctrl+G"));
@@ -5136,6 +5362,7 @@ impl App {
             KeyCode::Char('c') if alt => return self.editor_toggle_fold(),
             KeyCode::Char('x') if alt => return self.toggle_patch_view(),
             KeyCode::Char('v') if alt => return self.editor_mark_reviewed(),
+            KeyCode::Char('a') if alt => return self.ask_agent(),
             KeyCode::Up if alt => e.move_lines(false),
             KeyCode::Down if alt => e.move_lines(true),
             KeyCode::Char(c) if !ctrl && !alt => e.type_char(c),
@@ -5256,8 +5483,9 @@ impl App {
         }
         let near = self.focused_group();
         let had = self.dock.has(p);
+        let folded = self.dock.group_of(p).is_some_and(|g| g.collapsed);
         self.dock.open(p, near);
-        if !had {
+        if !had || folded {
             self.save_layout();
         }
     }
@@ -5519,6 +5747,142 @@ impl App {
         });
     }
 
+    pub fn sender(&self) -> Sender<Msg> {
+        self.tx.clone()
+    }
+
+    /// Resolve a path the agent gave (absolute, or relative to the workspace):
+    /// a repository and the path in it, or a file beside the repositories.
+    fn agent_path(&self, path: &str) -> Result<(Option<usize>, String), String> {
+        let roots: Vec<PathBuf> = self.repos.iter().map(|r| r.path.clone()).collect();
+        let cwd = self.agents.current().map(|s| s.dir.clone()).unwrap_or_else(|| self.root.clone());
+        if let Some((i, rel)) = crate::sessions::locate(path, &cwd, &roots) {
+            return Ok((Some(i), rel));
+        }
+        match self.loose_rel(path, &cwd) {
+            Some(rel) => Ok((None, rel)),
+            None => Err(format!("{path} is not a file of the user's workspace")),
+        }
+    }
+
+    /// The agent's MCP tools (see mcp.rs). The keyboard stays where the user is.
+    fn mcp_call(&mut self, tool: &str, args: &serde_json::Value) -> Result<String, String> {
+        let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
+        let keep = self.focus;
+        match tool {
+            "open_file" => {
+                let line = args.get("line").and_then(|l| l.as_u64()).map(|l| l.max(1) as usize);
+                let end = args.get("end_line").and_then(|l| l.as_u64()).map(|l| l as usize);
+                let (i, rel) = self.agent_path(path)?;
+                self.reveal(Pane::Changes);
+                match i {
+                    Some(i) => self.open_path(i, &rel, line.map(|l| l - 1), false),
+                    None => self.open_loose(&rel, line.map(|l| l - 1), false),
+                }
+                if let (Some(a), Some(b), Some(e)) = (line, end, self.editor.as_mut()) {
+                    if b > a && b <= e.lines.len() {
+                        e.anchor = Some((a - 1, 0));
+                        e.row = b - 1;
+                        e.col = e.lines[b - 1].chars().count();
+                    }
+                }
+                // Each file the agent shows keeps a tab of its own.
+                self.pin_tab();
+                self.focus = keep;
+                Ok(format!("Showing {rel}{} to the user in revisor.", line.map(|l| format!(" at line {l}")).unwrap_or_default()))
+            }
+            "show_changes" => {
+                let (i, rel) = if path.is_empty() {
+                    let Some((i, p, _)) = self.review_files().into_iter().next() else { return Ok("No uncommitted changes to review.".into()) };
+                    (i, p)
+                } else {
+                    match self.agent_path(path)? {
+                        (Some(i), rel) => (i, rel),
+                        (None, rel) => return Err(format!("{rel} is not in a git repository: use open_file")),
+                    }
+                };
+                let st = self.repos[i].status.clone().unwrap_or_default();
+                let (staged, code) = match (st.unstaged.iter().find(|f| f.path == rel), st.staged.iter().find(|f| f.path == rel)) {
+                    (Some(f), _) => (false, f.code),
+                    (None, Some(f)) => (true, f.code),
+                    _ => return Err(format!("{rel} has no uncommitted changes")),
+                };
+                if self.active != i {
+                    self.set_active(i);
+                }
+                self.reveal(Pane::Changes);
+                self.show_beside(Pane::Changes);
+                let title = format!("{rel} ({})", if staged { "Index" } else { "Working Tree" });
+                self.show_file(i, DiffTarget::Working { path: rel.clone(), staged, untracked: code == 'U' }, code, title, None);
+                self.scm_reveal(&rel);
+                self.pin_tab();
+                self.focus = keep;
+                Ok(format!("Showing the changes of {rel} ({}) to the user in revisor.", self.repos[i].name))
+            }
+            "propose_commit_message" => {
+                let message = args.get("message").and_then(|m| m.as_str()).unwrap_or("").trim().to_string();
+                if message.is_empty() {
+                    return Err("message is empty".into());
+                }
+                let want = args.get("repo").and_then(|r| r.as_str()).unwrap_or("");
+                let cwd = self.agents.current().map(|s| s.dir.clone()).unwrap_or_else(|| self.root.clone());
+                let i = if want.is_empty() && self.repos.len() == 1 {
+                    Some(0)
+                } else {
+                    let p = std::path::Path::new(want);
+                    let abs = crate::git::canonical(&if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) });
+                    self.repos.iter().position(|r| r.path == abs).or_else(|| self.repos.iter().position(|r| r.name == want))
+                };
+                let Some(i) = i else {
+                    let names: Vec<&str> = self.repos.iter().map(|r| r.name.as_str()).collect();
+                    return Err(format!("no repository \"{want}\" in the workspace; give its path or one of: {}", names.join(", ")));
+                };
+                if self.active != i {
+                    self.set_active(i);
+                }
+                let msg = &mut self.repos[i].scm.msg;
+                msg.set_text(&message);
+                // Shown from its first line, not scrolled to its end.
+                (msg.row, msg.col) = (0, 0);
+                self.reveal(Pane::Scm);
+                self.focus = keep;
+                Ok(format!("The message is in the commit box of {}: the user will review it and commit.", self.repos[i].name))
+            }
+            "review_status" => {
+                let mut out = String::new();
+                for r in &self.repos {
+                    let Some(st) = &r.status else { continue };
+                    let mut files: Vec<(&str, char)> = st.conflicts.iter().map(|f| (f.path.as_str(), '!')).chain(st.unstaged.iter().chain(&st.staged).map(|f| (f.path.as_str(), f.code))).collect();
+                    files.sort();
+                    files.dedup_by_key(|f| f.0);
+                    if files.is_empty() {
+                        continue;
+                    }
+                    out.push_str(&format!("{} ({}):\n", r.name, r.path.display()));
+                    for (p, c) in files {
+                        out.push_str(&format!("  [{}] {c} {p}\n", if r.reviewed.is(p) { "x" } else { " " }));
+                    }
+                }
+                Ok(if out.is_empty() { "No uncommitted changes.".into() } else { format!("[x] = reviewed by the user.\n{out}") })
+            }
+            _ => Err(format!("unknown tool {tool}")),
+        }
+    }
+
+    /// Fold or unfold a group in place (all its tabs); the focus leaves a folded one.
+    pub fn toggle_collapse(&mut self, gid: u32) {
+        if !self.dock.toggle_collapse(gid) {
+            return self.toast("The last open view of a column or row stays open", false);
+        }
+        let folded = self.dock.group(gid).is_some_and(|g| g.collapsed);
+        if folded && self.dock.group(gid).is_some_and(|g| g.tabs.contains(&self.focus)) {
+            if let Some(v) = self.dock.groups().into_iter().find(|g| !g.collapsed).map(|g| g.view()) {
+                self.set_focus(v);
+            }
+        }
+        self.save_layout();
+    }
+
     /// Name of the workspace (its folder).
     pub fn workspace_name(&self) -> String {
         self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.root.to_string_lossy().into_owned())
@@ -5580,6 +5944,181 @@ impl App {
                 self.open_workspace_path(&p, None, focus);
             }
             None => {}
+        }
+    }
+
+    /// The file on disk of a Files path ("" is the top of the tree).
+    fn explorer_abs(&self, p: &str) -> PathBuf {
+        if p.is_empty() {
+            return match (self.explorer.repo_mode, self.repo()) {
+                (true, Some(r)) => r.path.clone(),
+                _ => self.root.clone(),
+            };
+        }
+        match self.explorer.locate(p) {
+            (crate::explore::WORKSPACE, rel) => self.root.join(rel),
+            (id, rel) => {
+                let base = self.repo_dir(id);
+                if rel.is_empty() { base } else { base.join(rel) }
+            }
+        }
+    }
+
+    /// After a change on disk: list the files again, refresh the repositories.
+    fn files_changed(&mut self) {
+        self.explorer.stamp = 0;
+        for i in 0..self.repos.len() {
+            self.repos[i].last_status = None;
+            self.request_status(i);
+        }
+    }
+
+    /// Right-click in the Files view: on row `row`, or on the empty space below.
+    fn explorer_menu(&mut self, row: Option<usize>, x: u16, y: u16) {
+        let picked = row.and_then(|i| self.explorer.row_path(i)).map(|(p, d)| (p.to_string(), d));
+        let (path, is_dir) = picked.clone().unwrap_or((String::new(), true));
+        let abs = self.explorer_abs(&path);
+        // New files and pasting go into the folder, or beside the file.
+        let dir = if is_dir { abs.clone() } else { abs.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.root.clone()) };
+        let rel = path.clone();
+        let is_repo = picked.is_some() && self.explorer.mount_at(&path).is_some();
+        let mut items = vec![];
+        if picked.is_some() && !is_dir {
+            let p = path.clone();
+            items.push(item("Open", move |app| app.open_workspace_path(&p, None, true)));
+            items.push(MenuItem::sep());
+        }
+        let d1 = dir.clone();
+        items.push(item("New File…", move |app| app.new_file_dialog(d1, false)));
+        let d2 = dir.clone();
+        items.push(item("New Folder…", move |app| app.new_file_dialog(d2, true)));
+        items.push(MenuItem::sep());
+        if picked.is_some() && !is_repo {
+            let a = abs.clone();
+            items.push(item("Cut", move |app| app.file_clip = Some((a, true))));
+            let a = abs.clone();
+            items.push(item("Copy", move |app| app.file_clip = Some((a, false))));
+        }
+        let d3 = dir.clone();
+        items.push(MenuItem { enabled: self.file_clip.is_some(), ..item("Paste", move |app| app.paste_file(d3)) });
+        items.push(MenuItem::sep());
+        let a = abs.clone();
+        items.push(MenuItem { hint: "absolute".into(), ..item("Copy Path", move |app| app.copy_text(a.to_string_lossy().into_owned())) });
+        if picked.is_some() {
+            let r = rel.clone();
+            items.push(MenuItem { hint: "workspace".into(), ..item("Copy Relative Path", move |app| app.copy_text(r)) });
+        }
+        if picked.is_some() && !is_repo {
+            items.push(MenuItem::sep());
+            let a = abs.clone();
+            items.push(item("Rename…", move |app| app.rename_file_dialog(a)));
+            let a = abs.clone();
+            items.push(item("Delete…", move |app| app.delete_file_dialog(a)));
+        }
+        self.menu = Some(Menu::new(x, y, items));
+    }
+
+    fn copy_text(&mut self, text: String) {
+        crate::copy_to_clipboard(&text);
+        self.toast(format!("Copied {text}"), false);
+        self.clipboard = text;
+    }
+
+    fn new_file_dialog(&mut self, dir: PathBuf, folder: bool) {
+        let title = if folder { "New Folder" } else { "New File" };
+        self.dialog = Some(Dialog::new(title, format!("In {}", short_home(&dir))).text("Name", "", if folder { "e.g. scripts" } else { "e.g. notes.md" }).ok("Create", move |app, d| {
+            let name = d.get_text(0).trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            let p = dir.join(&name);
+            if p.exists() {
+                return app.toast(format!("{name} already exists"), true);
+            }
+            let res = if folder {
+                std::fs::create_dir_all(&p)
+            } else {
+                p.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::File::create(&p).map(|_| ()))
+            };
+            match res {
+                Ok(()) => {
+                    app.files_changed();
+                    if !folder {
+                        if let Some(rel) = app.loose_rel(&p.to_string_lossy(), &app.root.clone()) {
+                            app.open_workspace_path(&rel, None, true);
+                        }
+                    }
+                }
+                Err(e) => app.toast(format!("{name}: {e}"), true),
+            }
+        }));
+    }
+
+    fn rename_file_dialog(&mut self, abs: PathBuf) {
+        let name = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.dialog = Some(Dialog::new("Rename", short_home(&abs)).text("New name", &name, "").ok("Rename", move |app, d| {
+            let new = d.get_text(0).trim().to_string();
+            if new.is_empty() || new == name {
+                return;
+            }
+            let to = abs.with_file_name(&new);
+            if to.exists() {
+                return app.toast(format!("{new} already exists"), true);
+            }
+            match std::fs::rename(&abs, &to) {
+                Ok(()) => app.files_changed(),
+                Err(e) => app.toast(format!("{name}: {e}"), true),
+            }
+        }));
+    }
+
+    fn delete_file_dialog(&mut self, abs: PathBuf) {
+        let is_dir = abs.is_dir();
+        let what = format!("Delete {}{}? This cannot be undone.", short_home(&abs), if is_dir { " and everything in it" } else { "" });
+        self.dialog = Some(Dialog::new(if is_dir { "Delete Folder" } else { "Delete File" }, what).danger().ok("Delete", move |app, _| {
+            let res = if abs.is_dir() { std::fs::remove_dir_all(&abs) } else { std::fs::remove_file(&abs) };
+            match res {
+                Ok(()) => app.files_changed(),
+                Err(e) => app.toast(format!("{}: {e}", abs.display()), true),
+            }
+        }));
+    }
+
+    /// Paste the copied (or cut) file or folder into `dir`; a name that is taken
+    /// gets " copy".
+    fn paste_file(&mut self, dir: PathBuf) {
+        let Some((from, cut)) = self.file_clip.clone() else { return };
+        if !from.exists() {
+            self.file_clip = None;
+            return self.toast(format!("{} is gone", from.display()), true);
+        }
+        if dir.starts_with(&from) {
+            return self.toast("Cannot paste a folder into itself", true);
+        }
+        let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut to = dir.join(&name);
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() && from.is_file() => (s.to_string(), format!(".{e}")),
+            _ => (name.clone(), String::new()),
+        };
+        let mut k = 1;
+        while to.exists() {
+            to = dir.join(if k == 1 { format!("{stem} copy{ext}") } else { format!("{stem} copy {k}{ext}") });
+            k += 1;
+        }
+        let res = if cut {
+            std::fs::rename(&from, &to).or_else(|_| copy_all(&from, &to).and_then(|_| if from.is_dir() { std::fs::remove_dir_all(&from) } else { std::fs::remove_file(&from) }))
+        } else {
+            copy_all(&from, &to)
+        };
+        match res {
+            Ok(()) => {
+                if cut {
+                    self.file_clip = None;
+                }
+                self.files_changed();
+            }
+            Err(e) => self.toast(format!("{name}: {e}"), true),
         }
     }
 
@@ -6007,7 +6546,42 @@ impl App {
             }));
         }
         items.push(item("Change agent…", |app| app.change_agent()));
+        if self.configured_agent().is_some() {
+            items.push(item("Connect to revisor (MCP)…", |app| app.connect_agent()));
+            items.push(item("Commit message rules…", |app| app.commit_instructions_dialog()));
+        }
         self.menu = Some(Menu::new(x, y, items).titled("Agent"));
+    }
+
+    /// Register `revisor mcp` with the agent, with the agent's own official
+    /// command, shown first and run (in the Terminal view) only if the user agrees.
+    fn connect_agent(&mut self) {
+        let Some(agent) = self.configured_agent() else { return };
+        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "revisor".into());
+        let what = "The agent can then show you files and changes in revisor \
+                    (open_file, show_changes) and see what you marked as reviewed (review_status).";
+        match crate::mcp::add_command(&agent) {
+            Some(cmd) => {
+                let msg = format!("{what}\n\nrevisor will run {}'s own command, in the Terminal view:\n\n  {cmd}\n\nThen restart {} (right-click → Restart).", agent.name, agent.name);
+                self.dialog = Some(Dialog::new(format!("Connect {} to revisor", agent.name), msg).ok("Run it", move |app, _| {
+                    let words = crate::sessions::split_command(&cmd);
+                    let Some(program) = words.first().and_then(|w| crate::sessions::resolve(w)) else { return };
+                    let program = crate::term::Program { args: program.args.iter().cloned().chain(words[1..].iter().cloned()).collect(), ..program };
+                    let dir = app.root.clone();
+                    let title = app.shells.fresh_title("mcp add");
+                    app.push_session(Pane::Terminal, title, dir, Some(program), None);
+                    app.reveal(Pane::Terminal);
+                }));
+            }
+            None => {
+                let msg = format!(
+                    "{what}\n\nAdd a local (stdio) MCP server named \"revisor\" to {}'s settings, with this command:\n\n  {exe} mcp\n\nThen restart {}. (Copied to the clipboard.)",
+                    agent.name, agent.name
+                );
+                crate::copy_to_clipboard(&format!("{exe} mcp"));
+                self.dialog = Some(Dialog::new(format!("Connect {} to revisor", agent.name), msg));
+            }
+        }
     }
 
     /// Close session `k`; a running agent asks first.
@@ -6182,6 +6756,20 @@ impl App {
                 self.search.scroll = add(self.search.scroll, self.search.rows.len().saturating_sub(h));
             }
         }
+    }
+}
+
+/// Copy a file, or a folder and everything in it (links copied as files).
+fn copy_all(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    if from.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            copy_all(&e.path(), &to.join(e.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(from, to).map(|_| ())
     }
 }
 

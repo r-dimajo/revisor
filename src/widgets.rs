@@ -14,11 +14,13 @@ pub struct TextEdit {
     /// Cursor position in chars.
     pub col: usize,
     pub multiline: bool,
+    /// Other end of the selection (row, col), when text is selected.
+    pub anchor: Option<(usize, usize)>,
 }
 
 impl TextEdit {
     pub fn new(multiline: bool) -> Self {
-        Self { lines: vec![String::new()], row: 0, col: 0, multiline }
+        Self { lines: vec![String::new()], row: 0, col: 0, multiline, anchor: None }
     }
     pub fn with_text(text: &str, multiline: bool) -> Self {
         let mut t = Self::new(multiline);
@@ -38,6 +40,71 @@ impl TextEdit {
         }
         self.row = self.lines.len() - 1;
         self.col = self.lines[self.row].chars().count();
+        self.anchor = None;
+    }
+
+    /// The selected range, start first; None when nothing is selected.
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let a = self.anchor?;
+        let c = (self.row, self.col);
+        if a == c {
+            return None;
+        }
+        Some(if a < c { (a, c) } else { (c, a) })
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let ((r0, c0), (r1, c1)) = self.selection()?;
+        let mut out = String::new();
+        for r in r0..=r1 {
+            let l = &self.lines[r];
+            let a = if r == r0 { self.byte(r, c0) } else { 0 };
+            let b = if r == r1 { self.byte(r, c1) } else { l.len() };
+            out.push_str(&l[a..b]);
+            if r < r1 {
+                out.push('\n');
+            }
+        }
+        Some(out)
+    }
+
+    /// Remove the selected text; false when nothing was selected.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some(((r0, c0), (r1, c1))) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        let tail = self.lines[r1][self.byte(r1, c1)..].to_string();
+        let b0 = self.byte(r0, c0);
+        self.lines[r0].truncate(b0);
+        self.lines[r0].push_str(&tail);
+        self.lines.drain(r0 + 1..=r1);
+        (self.row, self.col, self.anchor) = (r0, c0, None);
+        true
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = Some((0, 0));
+        self.row = self.lines.len() - 1;
+        self.col = self.line_len(self.row);
+    }
+
+    /// Selected chars of line `row`, as a char range.
+    pub fn selected_cols(&self, row: usize) -> Option<(usize, usize)> {
+        let ((r0, c0), (r1, c1)) = self.selection()?;
+        if row < r0 || row > r1 {
+            return None;
+        }
+        let a = if row == r0 { c0 } else { 0 };
+        let b = if row == r1 { c1 } else { self.line_len(row) + 1 };
+        Some((a, b))
+    }
+
+    /// A mouse drag from the last click to (x, y): selects.
+    pub fn drag(&mut self, x: usize, y: usize) {
+        let a = self.anchor.unwrap_or((self.row, self.col));
+        self.click(x, y);
+        self.anchor = Some(a);
     }
     fn byte(&self, row: usize, col: usize) -> usize {
         self.lines[row].char_indices().nth(col).map(|(b, _)| b).unwrap_or(self.lines[row].len())
@@ -46,6 +113,7 @@ impl TextEdit {
         self.lines[row].chars().count()
     }
     pub fn insert_str(&mut self, s: &str) {
+        self.delete_selection();
         for c in s.chars() {
             if c == '\n' {
                 self.newline();
@@ -115,6 +183,36 @@ impl TextEdit {
             self.col = 0;
         }
     }
+    /// To the start of the word before the cursor (across lines).
+    pub fn word_left(&mut self) {
+        if self.col == 0 {
+            return self.left();
+        }
+        let chars: Vec<char> = self.lines[self.row].chars().collect();
+        let mut c = self.col;
+        while c > 0 && !chars[c - 1].is_alphanumeric() {
+            c -= 1;
+        }
+        while c > 0 && chars[c - 1].is_alphanumeric() {
+            c -= 1;
+        }
+        self.col = c;
+    }
+    /// To the end of the word after the cursor (across lines).
+    pub fn word_right(&mut self) {
+        let chars: Vec<char> = self.lines[self.row].chars().collect();
+        if self.col >= chars.len() {
+            return self.right();
+        }
+        let mut c = self.col;
+        while c < chars.len() && !chars[c].is_alphanumeric() {
+            c += 1;
+        }
+        while c < chars.len() && chars[c].is_alphanumeric() {
+            c += 1;
+        }
+        self.col = c;
+    }
     pub fn up(&mut self) -> bool {
         if self.row == 0 {
             return false;
@@ -159,18 +257,56 @@ impl TextEdit {
             col += 1;
         }
         self.col = col;
+        // The start of a drag.
+        self.anchor = Some((self.row, col));
     }
 
     /// Handle an editing key. Returns true when consumed.
+    /// Shift with a movement key selects; typing replaces the selection.
     pub fn handle_key(&mut self, key: &ratatui::crossterm::event::KeyEvent) -> bool {
         use ratatui::crossterm::event::{KeyCode, KeyModifiers};
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let movement = matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End);
+        if movement {
+            if shift {
+                if self.anchor.is_none() || self.selection().is_none() {
+                    self.anchor = Some((self.row, self.col));
+                }
+            } else if let Some((s, e)) = self.selection() {
+                // Left/Right on a selection go to its edge, like any editor.
+                self.anchor = None;
+                match key.code {
+                    KeyCode::Left => {
+                        (self.row, self.col) = s;
+                        return true;
+                    }
+                    KeyCode::Right => {
+                        (self.row, self.col) = e;
+                        return true;
+                    }
+                    _ => {}
+                }
+            } else {
+                self.anchor = None;
+            }
+        }
+        let edits = matches!(key.code, KeyCode::Backspace | KeyCode::Delete) || (matches!(key.code, KeyCode::Char(_) | KeyCode::Enter) && !ctrl && !alt);
+        if edits && self.delete_selection() && matches!(key.code, KeyCode::Backspace | KeyCode::Delete) {
+            return true;
+        }
         match key.code {
+            KeyCode::Char('a') if ctrl => self.select_all(),
             KeyCode::Char('w') if ctrl => self.delete_word(),
             KeyCode::Backspace if ctrl || alt => self.delete_word(),
+            KeyCode::Delete if ctrl || alt => {
+                let start = (self.row, self.col);
+                self.word_right();
+                self.anchor = Some(start);
+                self.delete_selection();
+            }
             KeyCode::Char('h') if ctrl => self.backspace(),
-            KeyCode::Char('a') if ctrl => self.home(),
             KeyCode::Char('e') if ctrl => self.end(),
             KeyCode::Char('u') if ctrl => {
                 let b = self.byte(self.row, self.col);
@@ -185,6 +321,8 @@ impl TextEdit {
             KeyCode::Enter if self.multiline && !ctrl && !alt => self.newline(),
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete(),
+            KeyCode::Left if ctrl || alt => self.word_left(),
+            KeyCode::Right if ctrl || alt => self.word_right(),
             KeyCode::Left => self.left(),
             KeyCode::Right => self.right(),
             KeyCode::Up if self.multiline => return self.up(),
@@ -381,5 +519,49 @@ impl Dialog {
             Some(Field::Select { options, sel, .. }) => *sel = (*sel + 1) % options.len().max(1),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod text_edit_tests {
+    use super::*;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, m: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, m)
+    }
+
+    #[test]
+    fn select_replace_and_delete() {
+        let mut t = TextEdit::with_text("feat: one\n\nbody line", true);
+        t.handle_key(&key(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(t.selected_text().as_deref(), Some("feat: one\n\nbody line"));
+        t.handle_key(&key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(t.text(), "");
+        t.set_text("fix: typo");
+        t.handle_key(&key(KeyCode::Home, KeyModifiers::NONE));
+        for _ in 0..3 {
+            t.handle_key(&key(KeyCode::Right, KeyModifiers::SHIFT));
+        }
+        assert_eq!(t.selected_text().as_deref(), Some("fix"));
+        t.handle_key(&key(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "d: typo");
+        // A drag selects across lines.
+        t.set_text("ab\ncd");
+        t.click(1, 0);
+        t.drag(1, 1);
+        assert_eq!(t.selected_text().as_deref(), Some("b\nc"));
+        assert!(t.delete_selection());
+        assert_eq!(t.text(), "ad");
+        // Ctrl+arrows jump words; with Shift they select.
+        t.set_text("feat(api): add auth");
+        t.handle_key(&key(KeyCode::Home, KeyModifiers::NONE));
+        t.handle_key(&key(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(t.col, 4);
+        t.handle_key(&key(KeyCode::Right, KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+        assert_eq!(t.selected_text().as_deref(), Some("(api"));
+        t.handle_key(&key(KeyCode::End, KeyModifiers::NONE));
+        t.handle_key(&key(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(t.col, 15);
     }
 }

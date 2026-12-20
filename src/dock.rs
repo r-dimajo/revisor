@@ -99,6 +99,8 @@ pub struct Group {
     pub id: u32,
     pub tabs: Vec<View>,
     pub active: usize,
+    /// Folded to one line (or a narrow column) in place, all its tabs with it.
+    pub collapsed: bool,
 }
 
 impl Group {
@@ -147,7 +149,15 @@ pub struct Border {
 pub struct Placed {
     pub groups: Vec<(u32, Rect)>,
     pub borders: Vec<Border>,
+    /// Collapsed groups, and the direction they fold along: Col = one row,
+    /// Row = a narrow column.
+    pub collapsed: Vec<(u32, Dir)>,
 }
+
+/// Size of a collapsed group: a framed line in a column, a framed narrow
+/// column in a row.
+pub const COLLAPSED_H: u16 = 3;
+pub const COLLAPSED_W: u16 = 3;
 
 impl Placed {
     pub fn group_at(&self, x: u16, y: u16) -> Option<(u32, Rect)> {
@@ -178,7 +188,7 @@ impl Dock {
     /// The classic layout: repositories over source control on the left, the
     /// graph over changes and output in the middle, the coding agent on the right.
     pub fn standard() -> Dock {
-        let g = |id, tabs: &[View]| Node::Group(Group { id, tabs: tabs.to_vec(), active: 0 });
+        let g = |id, tabs: &[View]| Node::Group(Group { id, tabs: tabs.to_vec(), active: 0, collapsed: false });
         let root = Node::Split {
             id: 100,
             dir: Dir::Row,
@@ -240,9 +250,9 @@ impl Dock {
         self.group_of(v).is_some()
     }
 
-    /// The view is on screen: the active tab of its group.
+    /// The view is on screen: the active tab of its group, which is not folded.
     pub fn shown(&self, v: View) -> bool {
-        self.group_of(v).is_some_and(|g| g.view() == v)
+        self.group_of(v).is_some_and(|g| g.view() == v && !g.collapsed)
     }
 
     /// Views on screen, in tree order.
@@ -260,15 +270,33 @@ impl Dock {
 
     // --- changes ---------------------------------------------------------------
 
-    /// Make `v` the active tab of its group. False if it is not in the layout.
+    /// Make `v` the active tab of its group (opening the group if it was
+    /// collapsed). False if it is not in the layout.
     pub fn activate(&mut self, v: View) -> bool {
         for g in self.groups_mut() {
             if let Some(k) = g.tabs.iter().position(|t| *t == v) {
                 g.active = k;
+                g.collapsed = false;
                 return true;
             }
         }
         false
+    }
+
+    /// Fold or unfold group `gid` in place. A group alone on screen (not in a
+    /// split) cannot fold, nor the last unfolded one of its split.
+    pub fn toggle_collapse(&mut self, gid: u32) -> bool {
+        if self.group(gid).is_some_and(|g| g.collapsed) {
+            self.group_mut(gid).expect("group").collapsed = false;
+            return true;
+        }
+        let Some(siblings) = siblings_of(&self.root, gid) else { return false };
+        // Something in the split must stay open to take the room.
+        if !siblings.iter().any(|n| !matches!(n, Node::Group(g) if g.collapsed || g.id == gid)) {
+            return false;
+        }
+        self.group_mut(gid).expect("group").collapsed = true;
+        true
     }
 
     /// Take a view out of the layout (closing its group if it was alone).
@@ -341,7 +369,7 @@ impl Dock {
             Drop::Side(gid, side) => {
                 let id = self.fresh_id();
                 let sid = self.fresh_id();
-                let new = Node::Group(Group { id, tabs: vec![v], active: 0 });
+                let new = Node::Group(Group { id, tabs: vec![v], active: 0, collapsed: false });
                 if !split_beside(&mut self.root, gid, side, new.clone(), sid) {
                     self.open(v, None);
                 }
@@ -349,8 +377,8 @@ impl Dock {
             Drop::Edge(side) => {
                 let id = self.fresh_id();
                 let sid = self.fresh_id();
-                let new = Node::Group(Group { id, tabs: vec![v], active: 0 });
-                let old = std::mem::replace(&mut self.root, Node::Group(Group { id: 0, tabs: vec![], active: 0 }));
+                let new = Node::Group(Group { id, tabs: vec![v], active: 0, collapsed: false });
+                let old = std::mem::replace(&mut self.root, Node::Group(Group { id: 0, tabs: vec![], active: 0, collapsed: false }));
                 let (dir, first) = side_dir(side);
                 let size = if dir == Dir::Row { 0.25 } else { 0.3 };
                 let kids = if first { vec![(size, new), (1.0 - size, old)] } else { vec![(1.0 - size, old), (size, new)] };
@@ -367,7 +395,7 @@ impl Dock {
             match &mut self.root {
                 Node::Split { dir: Dir::Row, kids, .. } => kids.insert(0, (size, node)),
                 _ => {
-                    let old = std::mem::replace(&mut self.root, Node::Group(Group { id: 0, tabs: vec![], active: 0 }));
+                    let old = std::mem::replace(&mut self.root, Node::Group(Group { id: 0, tabs: vec![], active: 0, collapsed: false }));
                     let id = self.fresh_id();
                     self.root = Node::Split { id, dir: Dir::Row, kids: vec![(size, node), (1.0 - size, old)] };
                 }
@@ -423,6 +451,9 @@ impl Dock {
                 Node::Group(g) => {
                     t.insert("tabs".into(), toml::Value::Array(g.tabs.iter().map(|v| toml::Value::String(v.key().into())).collect()));
                     t.insert("active".into(), toml::Value::Integer(g.active as i64));
+                    if g.collapsed {
+                        t.insert("collapsed".into(), toml::Value::Boolean(true));
+                    }
                 }
                 Node::Split { dir, kids, .. } => {
                     t.insert("split".into(), toml::Value::String(if *dir == Dir::Row { "row" } else { "column" }.into()));
@@ -436,7 +467,7 @@ impl Dock {
     }
 
     pub fn from_toml(v: &toml::Value) -> Option<Dock> {
-        let mut d = Dock { root: Node::Group(Group { id: 0, tabs: vec![], active: 0 }), next_id: 0, home: vec![], stash: None };
+        let mut d = Dock { root: Node::Group(Group { id: 0, tabs: vec![], active: 0, collapsed: false }), next_id: 0, home: vec![], stash: None };
         fn node(v: &toml::Value, d: &mut Dock, seen: &mut Vec<View>, depth: usize) -> Option<Node> {
             let t = v.as_table()?;
             if depth > 12 {
@@ -449,7 +480,8 @@ impl Dock {
                 }
                 seen.extend(&tabs);
                 let active = t.get("active").and_then(|x| x.as_integer()).unwrap_or(0).clamp(0, tabs.len() as i64 - 1) as usize;
-                return Some(Node::Group(Group { id: d.fresh_id(), tabs, active }));
+                let collapsed = t.get("collapsed").and_then(|x| x.as_bool()).unwrap_or(false);
+                return Some(Node::Group(Group { id: d.fresh_id(), tabs, active, collapsed }));
             }
             let dir = if t.get("split")?.as_str()? == "row" { Dir::Row } else { Dir::Col };
             let sizes = t.get("sizes").and_then(|x| x.as_array()).cloned().unwrap_or_default();
@@ -500,19 +532,31 @@ fn place(n: &Node, r: Rect, p: &mut Placed) {
     match n {
         Node::Group(g) => p.groups.push((g.id, r)),
         Node::Split { id, dir, kids } => {
-            let total: f32 = kids.iter().map(|(s, _)| *s).sum::<f32>().max(0.0001);
             let len = if *dir == Dir::Row { r.width } else { r.height };
             let min = if *dir == Dir::Row { MIN_W } else { MIN_H };
-            // Sizes in cells: proportional, each at least `min` when there is room.
-            let mut cells: Vec<u16> = kids.iter().map(|(s, _)| ((s / total) * len as f32).round() as u16).collect();
-            if len >= min * kids.len() as u16 {
-                for c in cells.iter_mut() {
-                    *c = (*c).max(min);
+            // Collapsed groups take a fixed size; the others share the rest.
+            let fixed = if *dir == Dir::Row { COLLAPSED_W } else { COLLAPSED_H };
+            let folded: Vec<bool> = kids.iter().map(|(_, k)| matches!(k, Node::Group(g) if g.collapsed)).collect();
+            for (k, (_, kid)) in kids.iter().enumerate() {
+                if let (true, Node::Group(g)) = (folded[k], kid) {
+                    p.collapsed.push((g.id, *dir));
                 }
             }
-            // Make them add up exactly: the biggest kid absorbs the difference.
+            let open = folded.iter().filter(|f| !**f).count() as u16;
+            let room = len.saturating_sub(fixed * (kids.len() as u16 - open));
+            let total: f32 = kids.iter().zip(&folded).filter(|(_, f)| !**f).map(|((s, _), _)| *s).sum::<f32>().max(0.0001);
+            // Sizes in cells: proportional, each at least `min` when there is room.
+            let mut cells: Vec<u16> = kids.iter().zip(&folded).map(|((s, _), f)| if *f { fixed } else { ((s / total) * room as f32).round() as u16 }).collect();
+            if room >= min * open {
+                for (c, f) in cells.iter_mut().zip(&folded) {
+                    if !*f {
+                        *c = (*c).max(min);
+                    }
+                }
+            }
+            // Make them add up exactly: the biggest open kid absorbs the difference.
             let sum: i32 = cells.iter().map(|c| *c as i32).sum();
-            if let Some(big) = (0..cells.len()).max_by_key(|k| cells[*k]) {
+            if let Some(big) = (0..cells.len()).filter(|k| !folded[*k]).max_by_key(|k| cells[*k]).or(cells.len().checked_sub(1)) {
                 cells[big] = (cells[big] as i32 + len as i32 - sum).max(0) as u16;
             }
             let mut off = 0u16;
@@ -526,7 +570,8 @@ fn place(n: &Node, r: Rect, p: &mut Placed) {
             }
             for k in 0..rects.len().saturating_sub(1) {
                 let (a, b) = (rects[k], rects[k + 1]);
-                if a.area() == 0 || b.area() == 0 {
+                // No dragging next to a collapsed group: it has a fixed size.
+                if a.area() == 0 || b.area() == 0 || folded[k] || folded[k + 1] {
                     continue;
                 }
                 // The last column / row of the first kid: its right or bottom frame line.
@@ -536,6 +581,17 @@ fn place(n: &Node, r: Rect, p: &mut Placed) {
             }
         }
     }
+}
+
+/// The kids of the split that holds group `gid` (None at the top).
+fn siblings_of(n: &Node, gid: u32) -> Option<Vec<&Node>> {
+    if let Node::Split { kids, .. } = n {
+        if kids.iter().any(|(_, c)| matches!(c, Node::Group(g) if g.id == gid)) {
+            return Some(kids.iter().map(|(_, c)| c).collect());
+        }
+        return kids.iter().find_map(|(_, c)| siblings_of(c, gid));
+    }
+    None
 }
 
 /// Remove the group `gid` from the tree (its parent keeps the other kids).
@@ -581,7 +637,7 @@ fn split_beside(n: &mut Node, gid: u32, side: Side, new: Node, sid: u32) -> bool
     let (dir, first) = side_dir(side);
     match n {
         Node::Group(g) if g.id == gid => {
-            let old = std::mem::replace(n, Node::Group(Group { id: 0, tabs: vec![], active: 0 }));
+            let old = std::mem::replace(n, Node::Group(Group { id: 0, tabs: vec![], active: 0, collapsed: false }));
             let kids = if first { vec![(0.5, new), (0.5, old)] } else { vec![(0.5, old), (0.5, new)] };
             *n = Node::Split { id: sid, dir, kids };
             true
@@ -771,5 +827,28 @@ mod tests {
         let p2 = d.place(area());
         let gh = |p: &Placed| p.groups.iter().find(|(g, _)| *g == d.group_of(View::Graph).unwrap().id).unwrap().1.height;
         assert!(gh(&p2) > gh(&p));
+    }
+
+    #[test]
+    fn collapse_in_place() {
+        let mut d = Dock::standard();
+        let graph = d.group_of(View::Graph).unwrap().id;
+        let changes = d.group_of(View::Changes).unwrap().id;
+        assert!(d.toggle_collapse(graph));
+        let p = d.place(area());
+        let r = p.groups.iter().find(|(g, _)| *g == graph).unwrap().1;
+        assert_eq!(r.height, COLLAPSED_H);
+        // The group below takes the room; the tiling stays exact.
+        let below = p.groups.iter().find(|(g, _)| *g == changes).unwrap().1;
+        assert_eq!(below.y, r.bottom());
+        let cells: u32 = p.groups.iter().map(|(_, r)| r.area()).sum();
+        assert_eq!(cells, area().area());
+        // The last open group of a split cannot fold too.
+        assert!(!d.toggle_collapse(changes));
+        // Showing one of its views opens it again; it is saved.
+        let saved = Dock::from_toml(&d.to_toml()).unwrap();
+        assert!(saved.group_of(View::Graph).unwrap().collapsed);
+        d.activate(View::Graph);
+        assert!(!d.group(graph).unwrap().collapsed);
     }
 }

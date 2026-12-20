@@ -19,6 +19,98 @@ pub struct Agent {
     pub command: String,
     /// Where to get it, shown when it is not installed.
     pub url: String,
+    /// Its command that registers revisor's MCP server (`{revisor}`: revisor's path).
+    pub mcp_add: Option<String>,
+    /// Its non-interactive command, for commit messages written in the
+    /// background: the prompt goes to stdin, or in place of `{prompt}`.
+    pub commit_command: Option<String>,
+}
+
+/// The agent's non-interactive mode (its documented one): `claude -p`,
+/// `codex exec`, `opencode run`, or `commit_command` from config.toml.
+pub fn commit_command(agent: &Agent) -> Option<String> {
+    if let Some(c) = &agent.commit_command {
+        return Some(c.clone());
+    }
+    let program = split_command(&agent.command).into_iter().next().unwrap_or_default();
+    match program.as_str() {
+        "claude" => Some("claude -p".into()),
+        "codex" => Some("codex exec -".into()),
+        "opencode" => Some("opencode run {prompt}".into()),
+        _ => None,
+    }
+}
+
+/// Run `command` in `dir` with `prompt` (stdin, or as the `{prompt}` word);
+/// its output, cleaned of code fences. Gives up after `secs` seconds.
+pub fn run_prompt(command: &str, dir: &Path, prompt: &str, secs: u64) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut words = split_command(command);
+    let inline = words.iter().any(|w| w.contains("{prompt}"));
+    for w in &mut words {
+        *w = w.replace("{prompt}", prompt);
+    }
+    let first = words.first().ok_or("empty command")?;
+    let program = resolve(first).ok_or_else(|| format!("{first} is not installed"))?;
+    let mut cmd = Command::new(&program.path);
+    cmd.args(&program.args).args(&words[1..]).current_dir(dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(if inline { Stdio::null() } else { Stdio::piped() });
+    let mut child = cmd.spawn().map_err(|e| format!("{first}: {e}"))?;
+    // Written on a thread too: a long prompt must not wait for the output to be read.
+    if let (false, Some(mut si)) = (inline, child.stdin.take()) {
+        let text = prompt.to_string();
+        std::thread::spawn(move || {
+            let _ = si.write_all(text.as_bytes());
+        });
+    }
+    // Read the pipes on threads, so a chatty program cannot block.
+    let mut so = child.stdout.take().ok_or("no output")?;
+    let mut se = child.stderr.take().ok_or("no output")?;
+    let out = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = so.read_to_string(&mut s);
+        s
+    });
+    let err = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = se.read_to_string(&mut s);
+        s
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st;
+        }
+        if start.elapsed().as_secs() >= secs {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{first} did not answer in {secs} s"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    if !status.success() {
+        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+        return Err(format!("{first} failed{}", if last.is_empty() { String::new() } else { format!(": {last}") }));
+    }
+    let msg = clean_message(&out);
+    if msg.is_empty() { Err(format!("{first} gave no message")) } else { Ok(msg) }
+}
+
+/// The message alone: no code fences, no surrounding quotes or blank lines.
+pub fn clean_message(s: &str) -> String {
+    let mut lines: Vec<&str> = s.trim().lines().collect();
+    if lines.first().is_some_and(|l| l.trim_start().starts_with("```")) {
+        lines.remove(0);
+        if let Some(k) = lines.iter().rposition(|l| l.trim_start().starts_with("```")) {
+            lines.truncate(k);
+        }
+    }
+    let t = lines.join("\n");
+    let t = t.trim();
+    let t = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(t);
+    t.trim().to_string()
 }
 
 /// The agents offered in the AGENTS view: the built-in ones, then `[[agents]]`
@@ -31,11 +123,17 @@ pub fn agents() -> Vec<Agent> {
         ("Antigravity", "agy", "https://antigravity.google"),
         ("OpenCode", "opencode", "https://opencode.ai"),
     ];
-    let mut out: Vec<Agent> = builtin.iter().map(|(n, c, u)| Agent { name: n.to_string(), command: c.to_string(), url: u.to_string() }).collect();
+    let mut out: Vec<Agent> = builtin.iter().map(|(n, c, u)| Agent { name: n.to_string(), command: c.to_string(), url: u.to_string(), mcp_add: None, commit_command: None }).collect();
     if let Some(toml::Value::Array(list)) = crate::theme::config_get("agents") {
         for v in list {
             let (Some(name), Some(command)) = (v.get("name").and_then(|x| x.as_str()), v.get("command").and_then(|x| x.as_str())) else { continue };
-            let a = Agent { name: name.into(), command: command.into(), url: v.get("url").and_then(|x| x.as_str()).unwrap_or("").into() };
+            let a = Agent {
+                name: name.into(),
+                command: command.into(),
+                url: v.get("url").and_then(|x| x.as_str()).unwrap_or("").into(),
+                mcp_add: v.get("mcp_add").and_then(|x| x.as_str()).map(String::from),
+                commit_command: v.get("commit_command").and_then(|x| x.as_str()).map(String::from),
+            };
             match out.iter_mut().find(|o| o.name == a.name) {
                 Some(o) => *o = a,
                 None => out.push(a),
@@ -350,6 +448,21 @@ mod tests {
 
     fn file(p: &str, l: Option<usize>, c: Option<usize>) -> Option<Link> {
         Some(Link::File { path: p.into(), line: l, col: c })
+    }
+
+    #[test]
+    fn commit_messages() {
+        assert_eq!(clean_message("```\nfeat: x\n\nbody\n```\n"), "feat: x\n\nbody");
+        assert_eq!(clean_message("  \"fix: y\"  "), "fix: y");
+        let a = Agent { name: "Claude Code".into(), command: "claude --verbose".into(), url: String::new(), mcp_add: None, commit_command: None };
+        assert_eq!(commit_command(&a).as_deref(), Some("claude -p"));
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir();
+            assert_eq!(run_prompt("sh -c 'cat >/dev/null; echo \"feat: from stdin\"'", &dir, "diff", 10).as_deref(), Ok("feat: from stdin"));
+            assert_eq!(run_prompt("echo {prompt}", &dir, "fix: inline", 10).as_deref(), Ok("fix: inline"));
+            assert!(run_prompt("sh -c 'exit 3'", &dir, "x", 10).is_err());
+        }
     }
 
     #[test]
