@@ -1,34 +1,36 @@
 # revisor
 
-**One terminal workspace to review everything: your agent's changes and your team's pull requests, across all your repositories.**
+**From prompt to merge request, in one terminal, across all your repositories.**
 
 ![revisor: repositories, files, a terminal and a diff side by side; a change marked reviewed, a search, a pull request thread answered and resolved under its line, then a new theme from Settings](docs/demo.gif)
 
-Agents write code faster than we can read it. **The hard part is no longer writing, it is
-checking: what changed, where, and is it right.** IDEs are built for typing code, and git
-TUIs show one repository at a time.
+With coding agents you no longer need an IDE with a thousand features: the agent writes
+the code. What you need is everything around it. **Telling it what to do, checking what
+it did, fixing a line, committing, and getting the change reviewed.** IDEs are built for
+typing code, and git tools show one repository at a time.
 
-**revisor is built for the review.** Your agent runs in one pane, its changes show up in the
-others, and you go through them file by file until everything is checked.
-
-**It is not an IDE and does not want to be one.** It is not an editor either: you can fix a
-line where you read it, but for real editing you keep your own editor.
+**revisor is that whole loop in one place.** Your agent runs in one view, its changes
+land in the others, you review them file by file, commit and push, then answer the
+review on the pull request. One small binary, every repository of your workspace.
 
 ## What it does
 
-- **Every repository at once.** Open a folder or a `.code-workspace`: all the git
-  repositories in it, plus the files beside them.
-- **Review mode.** Changes inline, a *reviewed* checkbox per file, jump to the next
-  unreviewed change, stage or revert a single hunk, commit and push.
-- **Your agent, beside the review.** Claude Code, Codex, OpenCode, Antigravity or any
-  CLI. Files it touches are marked, `Ctrl+click` opens its `file:line` links, and
-  `Alt+A` sends it a comment on the lines you selected.
-- **Pull and merge requests.** GitHub and GitLab, also multiple gitlab instances side by side.
-  Each thread sits under its line in the diff: read it, reply,
-  resolve, or start one on the lines you selected. Approve or request changes.
-- **The rest you need around it.** Git Graph, file tree, search, terminals, a layout
-  you arrange by dragging, 23 themes. Settings (`,` or ⚙ in the status bar) has them
-  all, with a live preview, next to icons, agent and editor.
+- **Agents.** Claude Code, Codex, OpenCode, Antigravity or any CLI, started in your
+  workspace. Files it touches are marked, `Ctrl+click` opens its `file:line` links,
+  `Alt+A` sends it a comment on the lines you selected. Through MCP it opens the diffs
+  it wants you to check, and ✦ Generate has it write the commit message.
+- **Repositories, Source Control and Git Graph.** Every git repository in the folder
+  (or `.code-workspace`) in one list. Pick one and its changes and history follow:
+  stage, commit, push, switch branches, see every branch in the graph.
+- **Editor.** Changes inline with syntax highlighting, a *reviewed* checkbox per file,
+  jump to the next unreviewed change, stage or revert a single hunk, fix what you read.
+- **Pull Requests.** GitHub and GitLab, several GitLab instances side by side. Each
+  thread sits under its line in the diff: read it, reply, resolve, or start one on the
+  lines you selected. Approve or request changes.
+- **Files, Search and Terminal.** The whole workspace: the repositories and the files
+  beside them, `git grep` across all of it, as many shells as you like.
+- **Your layout.** Drag views anywhere, stack, fold or close them. 23 themes, file
+  icons and the rest in Settings (`,` or ⚙ in the status bar).
 
 ## Lightweight
 
