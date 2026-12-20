@@ -13,7 +13,18 @@ curl -fsSL https://raw.githubusercontent.com/r-dimajo/revisor/main/install.sh | 
 
 Linux (including WSL) and macOS, x86_64 and arm64. Installs one static binary
 (~4 MB) to `~/.local/bin`; options: `sh -s -- --dir /usr/local/bin`,
-`--version v0.1.0`. Needs `git` in `PATH`. Or build it: `cargo install --locked --git
+`--version v0.1.1`.
+
+On Windows 10/11 (x86_64 and arm64), in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/r-dimajo/revisor/main/install.ps1 | iex
+```
+
+It installs to `%LOCALAPPDATA%\Programs\revisor` and adds it to your `PATH`. Use
+Windows Terminal; the built-in terminal starts PowerShell.
+
+Needs `git` in `PATH`. Or build it: `cargo install --locked --git
 https://github.com/r-dimajo/revisor`.
 
 ## Reviewing

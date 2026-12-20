@@ -48,6 +48,7 @@ OPTIONS:
 fn main() -> Result<()> {
     // Resolved now: once a self-update replaces the file, /proc/self/exe reads "… (deleted)".
     let exe = update::exe_path().ok();
+    update::remove_old_binary();
     let mut args = std::env::args().skip(1).peekable();
     let mut paths: Vec<PathBuf> = vec![];
     let mut depth = 3usize;
@@ -152,7 +153,7 @@ fn main() -> Result<()> {
             if repos.len() == before {
                 // Inside a repository but not at its root?
                 if let Ok(top) = git::run(&f, &["rev-parse", "--show-toplevel"]) {
-                    let top = PathBuf::from(top.trim());
+                    let top = git::canonical(&PathBuf::from(top.trim()));
                     if !top.as_os_str().is_empty() && !repos.contains(&top) {
                         repos.push(top);
                     }
@@ -181,6 +182,12 @@ fn restart(exe: &std::path::Path) {
         use std::os::unix::process::CommandExt;
         let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec();
         eprintln!("revisor: could not restart {}: {err}", exe.display());
+    }
+    // No exec on Windows: run the new binary as a child and pass on its exit code.
+    #[cfg(not(unix))]
+    match std::process::Command::new(exe).args(std::env::args_os().skip(1)).status() {
+        Ok(s) => std::process::exit(s.code().unwrap_or(0)),
+        Err(e) => eprintln!("revisor: could not restart {}: {e}", exe.display()),
     }
 }
 
@@ -270,7 +277,11 @@ fn run(terminal: &mut DefaultTerminal, app: &mut app::App) -> Result<()> {
 /// Suspend the TUI, run an interactive program (shell, editor, `git rebase -i`), resume.
 fn run_foreground(terminal: &mut DefaultTerminal, app: &mut app::App, fg: app::Foreground) -> Result<()> {
     restore_terminal();
+    // Through the shell, so that `editor = "code --wait"` works.
+    #[cfg(unix)]
     let status = std::process::Command::new("sh").arg("-c").arg(format!("{} \"$@\"", fg.program)).arg("sh").args(&fg.args).current_dir(&fg.dir).status();
+    #[cfg(not(unix))]
+    let status = std::process::Command::new("cmd").arg("/C").arg(&fg.program).args(&fg.args).current_dir(&fg.dir).status();
     if fg.pause || status.as_ref().map(|s| !s.success()).unwrap_or(true) {
         if let Err(e) = &status {
             eprintln!("revisor: failed to run {}: {e}", fg.program);
@@ -303,6 +314,11 @@ pub fn copy_to_clipboard(text: &str) {
     let mut out = stdout();
     let _ = out.write_all(seq.as_bytes());
     let _ = out.flush();
+    #[cfg(windows)]
+    win_clipboard(text);
+    #[cfg(windows)]
+    let tools: &[(&str, &[&str])] = &[];
+    #[cfg(not(windows))]
     let tools: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() { &[("wl-copy", &[])] } else { &[("xclip", &["-selection", "clipboard"]), ("xsel", &["-b", "-i"])] };
     for (cmd, args) in tools {
         if let Ok(mut child) = std::process::Command::new(cmd).args(*args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
@@ -312,6 +328,38 @@ pub fn copy_to_clipboard(text: &str) {
             std::thread::spawn(move || child.wait());
             break;
         }
+    }
+}
+
+/// Put `text` on the Windows clipboard (terminals without OSC 52, like conhost).
+#[cfg(windows)]
+fn win_clipboard(text: &str) {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let bytes = wide.len() * 2;
+    // SAFETY: standard clipboard sequence; the memory goes to the clipboard on success.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if !h.is_null() {
+            let p = GlobalLock(h) as *mut u16;
+            if p.is_null() {
+                GlobalFree(h);
+            } else {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+                GlobalUnlock(h);
+                if SetClipboardData(CF_UNICODETEXT as u32, h as _).is_null() {
+                    GlobalFree(h);
+                }
+            }
+        }
+        CloseClipboard();
     }
 }
 

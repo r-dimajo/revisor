@@ -1351,11 +1351,16 @@ impl Editor {
     }
 }
 
+/// External editor when neither `editor` in config.toml, $VISUAL nor $EDITOR is set.
+pub const DEFAULT_EXTERNAL: &str = if cfg!(windows) { "notepad" } else { "vi" };
+
 /// Arguments that open `file` at a line in a known external editor.
 /// `cmd` is the configured command (it may carry its own arguments).
 pub fn external_args(cmd: &str, file: &str, line: usize, col: usize) -> Vec<String> {
     let prog = cmd.split_whitespace().next().unwrap_or("");
     let name = std::path::Path::new(prog).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    // Windows launchers: code.cmd, nvim.exe.
+    let name = [".exe", ".cmd", ".bat"].iter().find_map(|x| name.strip_suffix(x)).unwrap_or(name);
     match name {
         "micro" => vec![format!("+{line}:{col}"), file.into()],
         "vi" | "vim" | "nvim" | "nano" | "emacs" | "emacsclient" | "kak" | "joe" | "mcedit" | "ne" => vec![format!("+{line}"), file.into()],

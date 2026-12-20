@@ -1,6 +1,6 @@
 [package]
 name = "revisor"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -17,6 +17,10 @@ toml = "0.9"
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"], optional = true }
 unicode-width = "0.2.3"
 vt100 = "0.18.1"
+
+[target.'cfg(windows)'.dependencies]
+# Already in the tree through crossterm: ConPTY for the terminal, the clipboard.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [features]
 default = ["syntect"]

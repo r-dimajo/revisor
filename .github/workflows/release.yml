@@ -40,6 +40,8 @@ jobs:
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
           - { target: x86_64-apple-darwin, os: macos-latest, zig: false }
           - { target: aarch64-apple-darwin, os: macos-latest, zig: false }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, zig: false }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest, zig: false }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -69,22 +71,30 @@ jobs:
         run: |
           set -euo pipefail
           name="revisor-${{ matrix.target }}"
+          # Windows: revisor.exe in a .zip; elsewhere revisor in a .tar.gz.
+          exe=revisor; ext=tar.gz
+          case "${{ matrix.target }}" in *windows*) exe=revisor.exe; ext=zip ;; esac
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/revisor" "dist/$name/"
+          cp "target/${{ matrix.target }}/release/$exe" "dist/$name/"
           for f in LICENSE LICENSE-MIT LICENSE-APACHE README.md THIRD-PARTY-NOTICES.md; do
             if [ -f "$f" ]; then cp "$f" "dist/$name/"; fi
           done
           cd dist
-          (cd "$name" && tar -czf "../$name.tar.gz" *)
-          if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256"
-          cat "$name.tar.gz.sha256"
-          file "$name/revisor" || true
+          if [ "$ext" = zip ]; then
+            (cd "$name" && 7z a -tzip "../$name.zip" . >/dev/null)
+          else
+            (cd "$name" && tar -czf "../$name.tar.gz" *)
+          fi
+          if command -v sha256sum >/dev/null; then sha256sum "$name.$ext"; else shasum -a 256 "$name.$ext"; fi > "$name.$ext.sha256"
+          cat "$name.$ext.sha256"
+          file "$name/$exe" || true
       - uses: actions/upload-artifact@v4
         with:
           name: revisor-${{ matrix.target }}
           path: |
             dist/*.tar.gz
-            dist/*.tar.gz.sha256
+            dist/*.zip
+            dist/*.sha256
           if-no-files-found: error
 
   release:
@@ -104,4 +114,5 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
-            dist/*.tar.gz.sha256
+            dist/*.zip
+            dist/*.sha256

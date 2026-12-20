@@ -618,7 +618,7 @@ impl App {
             app.add_repo(p);
         }
         // Start on the repo that contains the working directory, if any.
-        if let Ok(cwd) = std::env::current_dir().and_then(|c| c.canonicalize()) {
+        if let Ok(cwd) = std::env::current_dir().map(|c| crate::git::canonical(&c)) {
             if let Some(i) = app.repos.iter().enumerate().filter(|(_, r)| cwd.starts_with(&r.path)).max_by_key(|(_, r)| r.path.as_os_str().len()).map(|(i, _)| i) {
                 app.active = i;
             }
@@ -634,6 +634,7 @@ impl App {
     }
 
     pub fn add_repo(&mut self, p: PathBuf) -> Option<usize> {
+        let p = crate::git::canonical(&p);
         if self.repos.iter().any(|r| r.path == p) {
             return self.repos.iter().position(|r| r.path == p);
         }
@@ -1635,7 +1636,7 @@ impl App {
 
     pub fn repo_menu(&mut self, i: usize, x: u16, y: u16) {
         let path = self.repos[i].path.to_string_lossy().into_owned();
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+        let shell = crate::term::user_shell();
         let id = self.repos[i].id;
         let dir = self.repos[i].path.clone();
         let items = vec![
@@ -3812,7 +3813,7 @@ impl App {
         items.push(item("Open Themes Folder in Terminal", |app| {
             let dir = crate::theme::themes_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+            let shell = crate::term::user_shell();
             let id = app.repo().map(|r| r.id).unwrap_or(0);
             app.theme_orig = None;
             app.foreground = Some(Foreground { dir, program: shell, args: vec![], pause: false, repo: id });
@@ -3865,7 +3866,7 @@ impl App {
                 let _ = std::fs::write(&file, src);
             }
         }
-        let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
+        let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| crate::editor::DEFAULT_EXTERNAL.into());
         let id = self.repo().map(|r| r.id).unwrap_or(0);
         self.foreground = Some(Foreground { dir, program: editor, args: vec![file.to_string_lossy().into_owned()], pause: false, repo: id });
         self.reload_theme_after_fg = Some(name);
@@ -3987,7 +3988,7 @@ fn node_matches(n: &Node, q: &str) -> bool {
 
 fn shellexpand(s: &str) -> String {
     if let Some(rest) = s.strip_prefix("~/") {
-        if let Ok(h) = std::env::var("HOME") {
+        if let Ok(h) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             return format!("{h}/{rest}");
         }
     }
@@ -4488,7 +4489,7 @@ impl App {
             .or_else(|| std::env::var("VISUAL").ok())
             .or_else(|| std::env::var("EDITOR").ok())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "vi".into());
+            .unwrap_or_else(|| crate::editor::DEFAULT_EXTERNAL.into());
         let args = crate::editor::external_args(&cmd, &abs.to_string_lossy(), line, col);
         self.foreground = Some(Foreground { dir, program: cmd, args, pause: false, repo });
     }
@@ -4748,8 +4749,14 @@ impl App {
                 };
                 let staged = git::run(&dir, &["ls-files", "-s", "--", &path])?;
                 let mode = staged.split_whitespace().next().map(str::to_string).unwrap_or_else(|| {
-                    use std::os::unix::fs::PermissionsExt;
-                    let exec = std::fs::metadata(dir.join(&path)).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false);
+                    #[cfg(unix)]
+                    let exec = {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::metadata(dir.join(&path)).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+                    };
+                    // Windows has no executable bit: git itself records 100644.
+                    #[cfg(not(unix))]
+                    let exec = false;
                     if exec { "100755" } else { "100644" }.to_string()
                 });
                 let sha = git::run_codes(&dir, &["hash-object", "-w", "--stdin"], Some(&text), &[0])?;

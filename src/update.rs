@@ -129,7 +129,21 @@ fn target() -> Option<&'static str> {
         ("linux", "aarch64") => Some("aarch64-unknown-linux-musl"),
         ("macos", "x86_64") => Some("x86_64-apple-darwin"),
         ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+        ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
+        ("windows", "aarch64") => Some("aarch64-pc-windows-msvc"),
         _ => None,
+    }
+}
+
+/// Release archives: .zip on Windows, .tar.gz elsewhere.
+const ARCHIVE_EXT: &str = if cfg!(windows) { "zip" } else { "tar.gz" };
+
+/// How to reinstall by hand, for error messages.
+fn installer_hint() -> String {
+    if cfg!(windows) {
+        format!("irm https://raw.githubusercontent.com/{REPO}/main/install.ps1 | iex")
+    } else {
+        format!("curl -fsSL https://raw.githubusercontent.com/{REPO}/main/install.sh | sh")
     }
 }
 
@@ -141,7 +155,26 @@ fn sha256_file(p: &Path) -> Result<String, String> {
             return Ok(String::from_utf8_lossy(&o.stdout).split_whitespace().next().unwrap_or("").to_lowercase());
         }
     }
-    Err("cannot verify download: neither sha256sum nor shasum is installed".into())
+    // Windows: "SHA256 hash of <file>:\n<hex>\nCertUtil: ..." (older versions space the hex).
+    if let Ok(o) = Command::new("certutil").args(["-hashfile"]).arg(p).arg("SHA256").stdin(Stdio::null()).output()
+        && o.status.success()
+    {
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        if let Some(hex) = out.lines().map(|l| l.replace(' ', "").to_lowercase()).find(|l| l.len() == 64 && l.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Ok(hex);
+        }
+    }
+    Err("cannot verify download: neither sha256sum, shasum nor certutil is available".into())
+}
+
+/// Windows cannot overwrite a running .exe, but can rename it: the previous
+/// binary is left as revisor.exe.old and removed here on the next start.
+pub fn remove_old_binary() {
+    if cfg!(windows)
+        && let Ok(exe) = exe_path()
+    {
+        let _ = std::fs::remove_file(exe.with_extension("exe.old"));
+    }
 }
 
 /// Removes the directory on drop.
@@ -158,7 +191,7 @@ pub fn install(release: &Release) -> Result<PathBuf, String> {
     let cargo_hint = format!("build it from source with: cargo install --locked --git https://github.com/{REPO}");
     let target = target().ok_or_else(|| format!("no prebuilt binary for {}/{}; {cargo_hint}", std::env::consts::OS, std::env::consts::ARCH))?;
     let base = std::env::var("REVISOR_DOWNLOAD_BASE").unwrap_or_else(|_| format!("https://github.com/{REPO}/releases/download"));
-    let asset = format!("revisor-{target}.tar.gz");
+    let asset = format!("revisor-{target}.{ARCHIVE_EXT}");
     let url = format!("{}/{}/{asset}", base.trim_end_matches('/'), release.tag);
 
     let tmp = TempDir(std::env::temp_dir().join(format!("revisor-update-{}-{}", std::process::id(), now())));
@@ -176,23 +209,27 @@ pub fn install(release: &Release) -> Result<PathBuf, String> {
 
     let out = tmp.0.join("x");
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let st = Command::new("tar").arg("-xzf").arg(&archive).arg("-C").arg(&out).stdin(Stdio::null()).output().map_err(|e| format!("tar: {e}"))?;
+    // bsdtar (Windows 10+, macOS) reads .zip and .tar.gz alike; GNU tar wants -z.
+    let st = Command::new("tar").arg(if cfg!(windows) { "-xf" } else { "-xzf" }).arg(&archive).arg("-C").arg(&out).stdin(Stdio::null()).output().map_err(|e| format!("tar: {e}"))?;
     if !st.status.success() {
         return Err(format!("cannot extract {asset}: {}", String::from_utf8_lossy(&st.stderr).trim()));
     }
-    let new_bin = [out.join("revisor"), out.join(format!("revisor-{target}")).join("revisor")]
+    let bin = format!("revisor{}", std::env::consts::EXE_SUFFIX);
+    let new_bin = [out.join(&bin), out.join(format!("revisor-{target}")).join(&bin)]
         .into_iter()
         .find(|p| p.is_file())
         .ok_or("archive does not contain an revisor binary")?;
 
-    let exe = exe_path().and_then(|p| p.canonicalize()).map_err(|e| format!("cannot locate the running binary: {e}"))?;
+    let exe = exe_path().map(|p| crate::git::canonical(&p)).map_err(|e| format!("cannot locate the running binary: {e}"))?;
     let dir = exe.parent().ok_or("running binary has no parent directory")?;
     let staged = dir.join(format!(".revisor.update.{}", std::process::id()));
     let denied = |e: std::io::Error| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             format!(
-                "permission denied writing to {}; re-run the installer (curl -fsSL https://raw.githubusercontent.com/{REPO}/main/install.sh | sh) or retry with sudo",
-                dir.display()
+                "permission denied writing to {}; re-run the installer ({}) or retry {}",
+                dir.display(),
+                installer_hint(),
+                if cfg!(windows) { "as administrator" } else { "with sudo" }
             )
         } else {
             format!("cannot replace {}: {e}", exe.display())
@@ -204,8 +241,20 @@ pub fn install(release: &Release) -> Result<PathBuf, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
     }
+    #[cfg(windows)]
+    let old = {
+        let old = exe.with_extension("exe.old");
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(&exe, &old).map_err(|e| {
+            let _ = std::fs::remove_file(&staged);
+            denied(e)
+        })?;
+        old
+    };
     std::fs::rename(&staged, &exe).map_err(|e| {
         let _ = std::fs::remove_file(&staged);
+        #[cfg(windows)]
+        let _ = std::fs::rename(&old, &exe);
         denied(e)
     })?;
     Ok(exe)

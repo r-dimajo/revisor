@@ -4,20 +4,15 @@
 //! A reader thread forwards its output to the UI loop, which feeds the vt100
 //! parser; keys typed while the view has the focus go to the shell.
 
-use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::num::NonZeroU16;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 pub struct Terminal {
     pub parser: vt100::Parser,
-    master: File,
-    child: Child,
+    pty: pty::Pty,
     pub exited: bool,
     size: (u16, u16),
     /// Lines scrolled back into the history (0: following the output).
@@ -31,48 +26,22 @@ fn nz(v: u16) -> NonZeroU16 {
     NonZeroU16::new(v.max(1)).expect("non-zero")
 }
 
-fn set_winsize(fd: i32, rows: u16, cols: u16) {
-    let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
-    // SAFETY: fd is a valid pty master and ws a valid winsize.
-    unsafe {
-        libc::ioctl(fd, libc::TIOCSWINSZ, &ws);
-    }
+/// The shell the TERMINAL view (and "Open in Terminal") starts.
+pub fn user_shell() -> String {
+    pty::user_shell()
+}
+
+/// Short name of the shell for titles: "zsh", "pwsh".
+pub fn shell_name() -> String {
+    let s = user_shell();
+    let p = Path::new(&s);
+    p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or(s)
 }
 
 impl Terminal {
     /// Start the user's shell in `dir`, `rows` x `cols`. `notify` receives its output.
     pub fn spawn(dir: &Path, rows: u16, cols: u16, notify: impl Fn(Chunk) + Send + 'static) -> Result<Terminal, String> {
-        let (mut master, mut slave) = (0, 0);
-        let mut ws = libc::winsize { ws_row: rows.max(1), ws_col: cols.max(1), ws_xpixel: 0, ws_ypixel: 0 };
-        // SAFETY: openpty writes two fds; the null pointers mean "no name, default termios".
-        // Mutable pointers fit both signatures (const on Linux, mut on macOS).
-        let rc = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
-        if rc != 0 {
-            return Err(format!("could not open a pseudo-terminal: {}", std::io::Error::last_os_error()));
-        }
-        // SAFETY: openpty succeeded, so both fds are open and owned by us.
-        let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-        let io = |fd: &OwnedFd| fd.try_clone().map(Stdio::from).map_err(|e| e.to_string());
-        let mut cmd = Command::new(&shell);
-        cmd.current_dir(dir).stdin(io(&slave)?).stdout(io(&slave)?).stderr(io(&slave)?).env("TERM", "xterm-256color").env_remove("REVISOR_NO_UPDATE_CHECK");
-        // SAFETY: only async-signal-safe calls between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // The slave pty (fd 0 now) becomes the controlling terminal.
-                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = cmd.spawn().map_err(|e| format!("could not start {shell}: {e}"))?;
-        drop(slave);
-        let master = File::from(master);
-        let mut reader = master.try_clone().map_err(|e| e.to_string())?;
+        let (pty, mut reader) = pty::Pty::spawn(dir, rows.max(1), cols.max(1))?;
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 16 * 1024];
             loop {
@@ -85,7 +54,7 @@ impl Terminal {
                 }
             }
         });
-        Ok(Terminal { parser: vt100::Parser::new(nz(rows), nz(cols), 2000), master, child, exited: false, size: (rows, cols), scrolled: 0 })
+        Ok(Terminal { parser: vt100::Parser::new(nz(rows), nz(cols), 2000), pty, exited: false, size: (rows, cols), scrolled: 0 })
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -103,7 +72,7 @@ impl Terminal {
         }
         self.size = (rows, cols);
         self.parser.screen_mut().set_size(nz(rows), nz(cols));
-        set_winsize(self.master.as_raw_fd(), rows, cols);
+        self.pty.resize(rows, cols);
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
@@ -113,7 +82,7 @@ impl Terminal {
         if self.scrolled > 0 {
             self.scroll(-(self.scrolled as isize));
         }
-        let _ = self.master.write_all(bytes);
+        self.pty.write(bytes);
     }
 
     /// Scroll the history: positive goes back in time.
@@ -148,10 +117,300 @@ impl Terminal {
     }
 }
 
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+#[cfg(unix)]
+mod pty {
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+
+    pub fn user_shell() -> String {
+        std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into())
+    }
+
+    /// A shell running in a pseudo-terminal.
+    pub struct Pty {
+        master: File,
+        child: Child,
+    }
+
+    fn winsize(rows: u16, cols: u16) -> libc::winsize {
+        libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
+    }
+
+    impl Pty {
+        /// Start the shell; returns the pty and a reader for its output.
+        pub fn spawn(dir: &Path, rows: u16, cols: u16) -> Result<(Pty, File), String> {
+            let (mut master, mut slave) = (0, 0);
+            let mut ws = winsize(rows, cols);
+            // SAFETY: openpty writes two fds; the null pointers mean "no name, default termios".
+            // Mutable pointers fit both signatures (const on Linux, mut on macOS).
+            let rc = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
+            if rc != 0 {
+                return Err(format!("could not open a pseudo-terminal: {}", std::io::Error::last_os_error()));
+            }
+            // SAFETY: openpty succeeded, so both fds are open and owned by us.
+            let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+            let shell = user_shell();
+            let io = |fd: &OwnedFd| fd.try_clone().map(Stdio::from).map_err(|e| e.to_string());
+            let mut cmd = Command::new(&shell);
+            cmd.current_dir(dir).stdin(io(&slave)?).stdout(io(&slave)?).stderr(io(&slave)?).env("TERM", "xterm-256color").env_remove("REVISOR_NO_UPDATE_CHECK");
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // The slave pty (fd 0 now) becomes the controlling terminal.
+                    if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn().map_err(|e| format!("could not start {shell}: {e}"))?;
+            drop(slave);
+            let master = File::from(master);
+            let reader = master.try_clone().map_err(|e| e.to_string())?;
+            Ok((Pty { master, child }, reader))
+        }
+
+        pub fn resize(&mut self, rows: u16, cols: u16) {
+            let ws = winsize(rows, cols);
+            // SAFETY: the fd is our open pty master and ws a valid winsize.
+            unsafe {
+                libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws);
+            }
+        }
+
+        pub fn write(&mut self, bytes: &[u8]) {
+            let _ = self.master.write_all(bytes);
+        }
+    }
+
+    impl Drop for Pty {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod pty {
+    //! ConPTY: the Windows pseudo console (Windows 10 1809 and later).
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole};
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, INFINITE,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    };
+
+    fn on_path(exe: &str) -> Option<PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(exe)).find(|p| p.is_file())
+    }
+
+    /// $SHELL when it names a Windows program (Git Bash, nu…), else PowerShell 7,
+    /// Windows PowerShell, then cmd.
+    pub fn user_shell() -> String {
+        if let Ok(s) = std::env::var("SHELL")
+            && Path::new(&s).is_file()
+        {
+            return s;
+        }
+        for exe in ["pwsh.exe", "powershell.exe"] {
+            if let Some(p) = on_path(exe) {
+                return p.to_string_lossy().into_owned();
+            }
+        }
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
+    }
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(Some(0)).collect()
+    }
+
+    fn coord(rows: u16, cols: u16) -> COORD {
+        COORD { X: cols.min(i16::MAX as u16) as i16, Y: rows.min(i16::MAX as u16) as i16 }
+    }
+
+    fn last_err(what: &str) -> String {
+        format!("{what}: {}", std::io::Error::last_os_error())
+    }
+
+    struct Console(HPCON);
+    // SAFETY: an HPCON is a handle; ConPTY calls may come from any thread.
+    unsafe impl Send for Console {}
+
+    /// A shell attached to a pseudo console.
+    pub struct Pty {
+        input: File,
+        /// Taken and closed by the waiter thread when the shell exits.
+        console: Arc<Mutex<Option<Console>>>,
+        process: OwnedHandle,
+    }
+
+    fn pipe() -> Result<(OwnedHandle, OwnedHandle), String> {
+        let (mut r, mut w): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: CreatePipe writes two handles on success.
+        if unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), 0) } == 0 {
+            return Err(last_err("could not create a pipe"));
+        }
+        // SAFETY: both handles are open and owned by us now.
+        Ok(unsafe { (OwnedHandle::from_raw_handle(r), OwnedHandle::from_raw_handle(w)) })
+    }
+
+    impl Pty {
+        /// Start the shell; returns the pty and a reader for its output.
+        pub fn spawn(dir: &Path, rows: u16, cols: u16) -> Result<(Pty, File), String> {
+            let (in_read, in_write) = pipe()?;
+            let (out_read, out_write) = pipe()?;
+            let mut hpc: HPCON = 0;
+            // SAFETY: the pipe handles are valid; the console duplicates them.
+            let hr = unsafe { CreatePseudoConsole(coord(rows, cols), in_read.as_raw_handle(), out_write.as_raw_handle(), 0, &mut hpc) };
+            if hr != 0 {
+                return Err(format!("could not create a pseudo console (HRESULT {hr:#x}); Windows 10 1809 or later is needed"));
+            }
+            // The console holds its own copies of these ends.
+            drop(in_read);
+            drop(out_write);
+            let console = Console(hpc);
+
+            let shell = user_shell();
+            let process = match start(&shell, dir, hpc) {
+                Ok(p) => p,
+                Err(e) => {
+                    // SAFETY: hpc is open and nobody else holds it.
+                    unsafe { ClosePseudoConsole(console.0) };
+                    return Err(e);
+                }
+            };
+
+            // When the shell exits, close the console so that the reader sees EOF.
+            let console = Arc::new(Mutex::new(Some(console)));
+            let mut waiter: HANDLE = std::ptr::null_mut();
+            // SAFETY: duplicating our own process handle into our own process.
+            let dup = unsafe { DuplicateHandle(GetCurrentProcess(), process.as_raw_handle(), GetCurrentProcess(), &mut waiter, 0, 0, DUPLICATE_SAME_ACCESS) };
+            if dup != 0 {
+                let waiter = SendHandle(waiter);
+                let console = Arc::clone(&console);
+                std::thread::spawn(move || {
+                    let waiter = waiter;
+                    // SAFETY: waiter is our own process handle, closed once here.
+                    unsafe {
+                        WaitForSingleObject(waiter.0, INFINITE);
+                        CloseHandle(waiter.0);
+                    }
+                    if let Some(c) = console.lock().ok().and_then(|mut g| g.take()) {
+                        // SAFETY: taken out of the mutex, so closed exactly once.
+                        unsafe { ClosePseudoConsole(c.0) };
+                    }
+                });
+            }
+            Ok((Pty { input: File::from(in_write), console, process }, File::from(out_read)))
+        }
+
+        pub fn resize(&mut self, rows: u16, cols: u16) {
+            if let Ok(g) = self.console.lock()
+                && let Some(c) = g.as_ref()
+            {
+                // SAFETY: the console is open while it is in the mutex.
+                unsafe { ResizePseudoConsole(c.0, coord(rows, cols)) };
+            }
+        }
+
+        pub fn write(&mut self, bytes: &[u8]) {
+            let _ = self.input.write_all(bytes);
+        }
+    }
+
+    struct SendHandle(HANDLE);
+    // SAFETY: a process handle may be waited on from any thread.
+    unsafe impl Send for SendHandle {}
+
+    /// CreateProcess `shell` in `dir`, attached to the pseudo console `hpc`.
+    fn start(shell: &str, dir: &Path, hpc: HPCON) -> Result<OwnedHandle, String> {
+        let mut size = 0usize;
+        // SAFETY: the first call only reports the size of the attribute list.
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+        let mut list_buf = vec![0u64; size.div_ceil(8).max(1)];
+        let list = list_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        // SAFETY: list points to `size` writable, aligned bytes.
+        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+            return Err(last_err("could not set up the pseudo console"));
+        }
+        struct List(LPPROC_THREAD_ATTRIBUTE_LIST);
+        impl Drop for List {
+            fn drop(&mut self) {
+                // SAFETY: initialized above, deleted once.
+                unsafe { DeleteProcThreadAttributeList(self.0) };
+            }
+        }
+        let list = List(list);
+        // SAFETY: PSEUDOCONSOLE takes the HPCON value itself as the attribute.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(list.0, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize, hpc as *const c_void, std::mem::size_of::<HPCON>(), std::ptr::null_mut(), std::ptr::null())
+        };
+        if ok == 0 {
+            return Err(last_err("could not attach the pseudo console"));
+        }
+        // SAFETY: STARTUPINFOEXW is plain data; zero is its documented initial state.
+        let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si.lpAttributeList = list.0;
+        // Do not hand our own (redirected) std handles to the shell.
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+        si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+        si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+        let quoted = if shell.starts_with('"') { shell.to_string() } else { format!("\"{shell}\"") };
+        let stem = Path::new(shell).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let line = if matches!(stem.as_str(), "pwsh" | "powershell") { format!("{quoted} -NoLogo") } else { quoted };
+        let mut line = wide(std::ffi::OsStr::new(&line));
+        let dir = wide(dir.as_os_str());
+        // SAFETY: PROCESS_INFORMATION is plain data filled by CreateProcessW.
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: every pointer is valid for the call; the command line buffer is mutable.
+        let ok = unsafe {
+            CreateProcessW(
+                std::ptr::null(),
+                line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                std::ptr::null(),
+                dir.as_ptr(),
+                &si.StartupInfo,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(last_err(&format!("could not start {shell}")));
+        }
+        // SAFETY: CreateProcessW returned two open handles that we own.
+        unsafe { CloseHandle(pi.hThread) };
+        Ok(unsafe { OwnedHandle::from_raw_handle(pi.hProcess) })
+    }
+
+    impl Drop for Pty {
+        fn drop(&mut self) {
+            // The waiter thread then closes the console.
+            // SAFETY: our own open process handle.
+            unsafe { TerminateProcess(self.process.as_raw_handle(), 1) };
+        }
     }
 }
 
@@ -252,8 +511,9 @@ mod tests {
             let _ = tx.send(c);
         })
         .unwrap();
-        t.write(b"echo revisor-$((6*7))\r");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Arithmetic, so the typed line itself cannot match.
+        t.write(if cfg!(windows) { b"echo revisor-$(6*7)\r".as_slice() } else { b"echo revisor-$((6*7))\r".as_slice() });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while std::time::Instant::now() < deadline {
             if let Ok(Some(b)) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
                 t.feed(&b);
@@ -263,5 +523,79 @@ mod tests {
             }
         }
         panic!("no output: {:?}", t.parser.screen().contents());
+    }
+
+    /// The real binary in a real pseudo terminal (ConPTY on Windows):
+    ///
+    ///   REVISOR_SMOKE_EXE=path/to/revisor REVISOR_SMOKE_DIR=workspace \
+    ///   REVISOR_SMOKE_KEYS="SNAP DOWN ENTER SNAP" cargo test smoke -- --ignored --nocapture
+    ///
+    /// Keys: ENTER ESC TAB UP DOWN LEFT RIGHT F1 ALT-x CTRL-x, SNAP prints the screen, WAIT
+    /// waits 2 s more, anything else is typed. The screen is printed at the end.
+    #[test]
+    #[ignore]
+    fn smoke_real_binary() {
+        let exe = std::env::var("REVISOR_SMOKE_EXE").expect("REVISOR_SMOKE_EXE");
+        let dir = std::env::var("REVISOR_SMOKE_DIR").expect("REVISOR_SMOKE_DIR");
+        let keys = std::env::var("REVISOR_SMOKE_KEYS").unwrap_or_default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut t = Terminal::spawn(Path::new(&dir), 32, 120, move |c| {
+            let _ = tx.send(c);
+        })
+        .unwrap();
+        let pump = |t: &mut Terminal, ms: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+                match rx.recv_timeout(left) {
+                    Ok(Some(b)) => t.feed(&b),
+                    Ok(None) => t.exited = true,
+                    Err(_) => {}
+                }
+            }
+        };
+        let snap = |t: &Terminal, label: &str| {
+            println!("----- {label} -----");
+            let (_, cols) = t.parser.screen().size();
+            for line in t.parser.screen().rows(0, cols.into()) {
+                println!("|{}", line.trim_end());
+            }
+        };
+        pump(&mut t, 3000);
+        let cmd = if cfg!(windows) { format!("& '{exe}' '{dir}'\r") } else { format!("'{exe}' '{dir}'\r") };
+        t.write(cmd.as_bytes());
+        pump(&mut t, 5000);
+        for k in keys.split_whitespace() {
+            let n = KeyModifiers::NONE;
+            let ev = |c| Some(KeyEvent::new(c, n));
+            let key = match k {
+                "SNAP" => {
+                    snap(&t, "SNAP");
+                    continue;
+                }
+                "WAIT" => {
+                    pump(&mut t, 2000);
+                    continue;
+                }
+                "ENTER" => ev(KeyCode::Enter),
+                "ESC" => ev(KeyCode::Esc),
+                "TAB" => ev(KeyCode::Tab),
+                "UP" => ev(KeyCode::Up),
+                "DOWN" => ev(KeyCode::Down),
+                "LEFT" => ev(KeyCode::Left),
+                "RIGHT" => ev(KeyCode::Right),
+                "F1" => ev(KeyCode::F(1)),
+                _ if k.starts_with("ALT-") => Some(KeyEvent::new(KeyCode::Char(k[4..].chars().next().unwrap()), KeyModifiers::ALT)),
+                _ if k.starts_with("CTRL-") => Some(KeyEvent::new(KeyCode::Char(k[5..].chars().next().unwrap()), KeyModifiers::CONTROL)),
+                _ => None,
+            };
+            match key {
+                Some(e) => {
+                    t.key(e);
+                }
+                None => t.write(k.as_bytes()),
+            }
+            pump(&mut t, 1200);
+        }
+        snap(&t, "END");
     }
 }

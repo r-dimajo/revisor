@@ -123,7 +123,15 @@ pub fn bold(c: Color) -> Style {
 // ---------------------------------------------------------------------------
 
 pub fn config_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        // Windows: %APPDATA%\revisor
+        if cfg!(windows)
+            && let Some(a) = std::env::var_os("APPDATA")
+        {
+            return PathBuf::from(a);
+        }
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+    });
     let dir = base.join("revisor");
     // revisor used to be called anygit: carry its settings and themes over once.
     let old = base.join("anygit");

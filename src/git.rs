@@ -743,9 +743,29 @@ pub fn load_diff(repo: &Path, t: &DiffTarget) -> Result<String> {
 
 const SKIP_DIRS: &[&str] = &["node_modules", "target", "build", "dist", "vendor", "__pycache__", ".venv", "venv"];
 
+/// Absolute, resolved form of `p`. On Windows without the `\\?\` prefix that
+/// `canonicalize` adds (shells, editors and users do not expect it), and with
+/// backslashes, so that git's `C:/x` and `C:\x` compare equal.
+pub fn canonical(p: &Path) -> PathBuf {
+    let c = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = c.to_string_lossy().replace('/', "\\");
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+        return PathBuf::from(s);
+    }
+    #[cfg(not(windows))]
+    c
+}
+
 pub fn discover(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if is_repo(dir) {
-        let p = dir.canonicalize().unwrap_or(dir.to_path_buf());
+        let p = canonical(dir);
         if !out.contains(&p) {
             out.push(p);
         }
@@ -845,6 +865,15 @@ fn strip_jsonc(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn canonical_has_no_verbatim_prefix() {
+        let t = std::env::temp_dir();
+        let c = canonical(&t);
+        let s = c.to_string_lossy();
+        assert!(!s.starts_with(r"\\?\") && !s.contains('/'), "{s}");
+        assert_eq!(canonical(Path::new(&s.replace('\\', "/"))), c);
+    }
     #[test]
     fn jsonc() {
         let s = "{ // c\n \"folders\": [ {\"path\": \"a\"}, /* x */ {\"path\": \"b//c\"}, ], }";

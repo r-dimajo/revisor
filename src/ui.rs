@@ -2061,7 +2061,7 @@ fn draw_search(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option<(
 }
 
 fn draw_terminal(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option<(u16, u16)> {
-    let shell = std::env::var("SHELL").ok().and_then(|s| s.rsplit('/').next().map(String::from)).unwrap_or_else(|| "sh".into());
+    let shell = crate::term::shell_name();
     let inner = pane_box(app, buf, r, &format!("· {shell}"), "", th);
     if inner.width < 2 || inner.height < 1 {
         return None;
