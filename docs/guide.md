@@ -99,6 +99,9 @@ to resize. `_` folds a group in place, with all its tabs, to one line (or a narr
 column); click it, or press one of its numbers, to open it again. `×` closes a view,
 its number brings it back. The layout is saved.
 
+To move fast through a long file or list, drag its scrollbar, or hold Shift or Alt
+while turning the wheel to scroll a page at a time.
+
 ## Keys
 
 The status bar shows only the modes; `F1` lists every key.

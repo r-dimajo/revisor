@@ -143,17 +143,24 @@ fn draw_collapsed(app: &mut App, buf: &mut Buffer, r: Rect, g: &crate::dock::Gro
         let y = inner.y;
         let mut x = inner.x;
         x += put(buf, x, y, 2, "▸ ", fg(if hot { th.accent } else { th.dim }));
-        for v in &g.tabs {
-            let label = format!(" {} {} ", v.number(), v.title());
+        for (k, v) in g.tabs.iter().enumerate() {
+            if k > 0 {
+                x += put(buf, x, y, 1, "│", fg(th.border));
+            }
             let room = inner.right().saturating_sub(x + 3);
-            if room < 4 {
+            if room < 6 {
                 break;
             }
-            let w = (label.width() as u16).min(room);
+            let num = format!(" {} ", v.number());
+            let name = format!(" {} ", v.title());
+            let w = ((num.width() + 1 + name.width()) as u16).min(room);
             let tr = Rect { x, y, width: w, height: 1 };
-            put(buf, x, y, w, &label, name_st(app, tr));
+            let st = name_st(app, tr);
+            let nx = x + put(buf, x, y, w, &num, st.add_modifier(Modifier::BOLD));
+            let nx = nx + put(buf, nx, y, 1, "·", fg(th.dim));
+            put(buf, nx, y, (x + w).saturating_sub(nx), &name, st);
             app.hits.push((tr, Hit::Expand(g.id, Some(*v))));
-            x += w + 1;
+            x += w;
         }
         put(buf, inner.right().saturating_sub(2), y, 1, "▢", fg(if hot { th.accent } else { th.dim }));
     } else {
@@ -161,17 +168,21 @@ fn draw_collapsed(app: &mut App, buf: &mut Buffer, r: Rect, g: &crate::dock::Gro
         let mut y = inner.y;
         put(buf, x, y, 1, "▸", fg(if hot { th.accent } else { th.dim }));
         y += 2;
-        for v in &g.tabs {
+        for (k, v) in g.tabs.iter().enumerate() {
+            if k > 0 && y < inner.bottom() {
+                put(buf, x, y, 1, "─", fg(th.border));
+                y += 2;
+            }
             if y >= inner.bottom() {
                 break;
             }
-            // Its number, then its name downwards.
-            let text: Vec<String> = std::iter::once(v.number().to_string()).chain(v.title().chars().map(|c| if c == ' ' { "·".to_string() } else { c.to_string() })).collect();
+            // Its number, a divider, then its name downwards.
+            let text: Vec<String> = [v.number().to_string(), "·".to_string()].into_iter().chain(v.title().chars().map(|c| if c == ' ' { " ".to_string() } else { c.to_string() })).collect();
             let n = (text.len() as u16).min(inner.bottom().saturating_sub(y));
             let tr = Rect { x: r.x, y, width: r.width, height: n };
             let st = name_st(app, tr);
             for (k, ch) in text.iter().take(n as usize).enumerate() {
-                let s = if k == 0 { st.add_modifier(Modifier::BOLD) } else { st };
+                let s = match k { 0 => st.add_modifier(Modifier::BOLD), 1 => fg(th.dim), _ => st };
                 put(buf, x, y + k as u16, 1, ch, s);
             }
             app.hits.push((tr, Hit::Expand(g.id, Some(*v))));
@@ -266,11 +277,18 @@ fn button(app: &mut App, buf: &mut Buffer, x: u16, y: u16, maxw: u16, label: &st
     w
 }
 
+thread_local! {
+    /// Scrollbars drawn this frame: (bar column, total, visible, offset).
+    static BARS: std::cell::RefCell<Vec<crate::app::Bar>> = const { std::cell::RefCell::new(vec![]) };
+}
+
 fn scrollbar(buf: &mut Buffer, r: Rect, total: usize, offset: usize, th: &Theme) {
     let h = r.height as usize;
     if total <= h || h == 0 {
         return;
     }
+    let bar = Rect { x: r.right() - 1, width: 1, ..r };
+    BARS.with(|b| b.borrow_mut().push(crate::app::Bar { rect: bar, total, visible: h, offset: offset.min(total - h) }));
     let thumb = (h * h / total).max(1);
     let max_off = total - h;
     let pos = (offset.min(max_off) * (h - thumb)) / max_off.max(1);
@@ -365,6 +383,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let th = theme::t();
     let area = f.area();
     app.hits.clear();
+    BARS.with(|b| b.borrow_mut().clear());
     let buf = f.buffer_mut();
     fill(buf, area, Style::new().bg(th.bg).fg(th.fg));
     let mut a = compute_areas(app, area);
@@ -446,6 +465,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         put(buf, r.x + r.width.saturating_sub(lw) / 2, r.y + r.height / 2, lw, &label, Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD));
     }
     draw_status(app, buf, a.status, &th);
+    app.bars = BARS.with(|b| std::mem::take(&mut *b.borrow_mut()));
     if app.help {
         draw_help(app, buf, area, &th);
     }
@@ -1579,7 +1599,7 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
     let show_toggles = r.width.saturating_sub(tabs_end - r.x) > rw + tw + 20;
     let reserve = rw + 2 + if show_toggles { tw } else { 0 };
     let mut tx = tabs_end;
-    let end = r.right().saturating_sub(reserve + 5);
+    let end = r.right().saturating_sub(reserve + 8);
     if app.repos.len() > 1 {
         if let Some(name) = app.repos.iter().find(|x| x.id == ed.repo).map(|x| x.name.clone()) {
             tx += put(buf, tx, r.y, end.saturating_sub(tx), &format!(" {name} ·"), fg(th.dim));
@@ -1598,7 +1618,7 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
     put_trunc(buf, tx, r.y, end.saturating_sub(tx), &format!("{} · {versions} ", ed.lang()), fg(th.dim));
     let mut toggle_rects = vec![];
     if show_toggles {
-        let mut bx = r.right().saturating_sub(reserve + 4);
+        let mut bx = r.right().saturating_sub(reserve + 7);
         for (label, hit) in toggles {
             let w = label.width() as u16 + 2;
             toggle_rects.push((Rect { x: bx, y: r.y, width: w, height: 1 }, label, hit));
@@ -1606,7 +1626,7 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
         }
     }
     if r.width > rw + 20 {
-        put(buf, r.right().saturating_sub(rw + 5), r.y, rw, &right, fg(th.dim));
+        put(buf, r.right().saturating_sub(rw + 8), r.y, rw, &right, fg(th.dim));
     }
     if inner.height == 0 || inner.width < 10 {
         return None;
@@ -2440,7 +2460,7 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
         for v in views {
             let sx = x;
             let n = v.number();
-            x += put(buf, x, r.y, 1, &n.to_string(), bold(th.fg));
+            x += put(buf, x, r.y, 2, &format!("{n} "), bold(th.fg));
             let st = if v == app.focus {
                 Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD)
             } else if !app.dock.has(v) {
@@ -2788,7 +2808,7 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
         ("Terminal (8) · Agents (9)", &[("keys go to the program", "Alt+1-9 or Alt+hjkl leave it"), ("Alt+N  Alt+W", "Terminal: new shell / close it"), ("Alt+,  Alt+.", "Terminal: previous / next shell"), ("Ctrl+click", "Open a file:line or URL from the output"), ("Alt+A in the Editor", "Comment the selected lines for the agent"), ("right-click Agents", "Restart / change the agent, connect it to revisor (MCP)"), ("✦ Generate on the commit box", "The agent writes the commit message (right-click: its rules)"), ("Shift+PgUp/PgDn, wheel", "Scroll back")]),
         ("Pane (Ctrl+p)", &[("1-9  x", "Show / hide a view / close the focused one"), ("HJKL", "Move the focused view to that side"), ("s  z  r", "Side bar / zoom / reset layout"), ("hjkl", "Move focus")]),
         ("Resize (Ctrl+n)", &[("hjkl / arrows, + -", "Move borders, grow / shrink pane"), ("c  < >  0", "Graph column: pick, narrow / widen, reset")]),
-        ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag a tab", "Move a view: onto tabs, a side, or a screen edge"), ("_ on a border", "Fold the group in place (click it to open)"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll")]),
+        ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag a tab", "Move a view: onto tabs, a side, or a screen edge"), ("_ on a border", "Fold the group in place (click it to open)"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll (Shift/Alt+wheel: a page)"), ("drag a scrollbar", "Scroll fast to any point")]),
     ];
     // Two columns when there is room: Global on the left, the rest on the right.
     let two = area.width >= 130;

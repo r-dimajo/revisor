@@ -157,6 +157,15 @@ pub enum HunkAct {
     Revert,
 }
 
+/// A scrollbar on screen: its column, and the list it scrolls.
+#[derive(Clone, Copy, Debug)]
+pub struct Bar {
+    pub rect: Rect,
+    pub total: usize,
+    pub visible: usize,
+    pub offset: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     Pane(Pane),
@@ -552,6 +561,9 @@ pub struct App {
     term_press: Option<(Pane, u16, u16)>,
     /// Selecting in the commit message with the mouse.
     msg_drag: bool,
+    /// Scrollbars on screen, and the one being dragged (with the offset set).
+    pub bars: Vec<Bar>,
+    bar_drag: Option<(Bar, usize)>,
     /// The repository whose commit message the agent is writing.
     pub commit_gen: Option<u64>,
     /// Text copied or cut in the editor.
@@ -655,6 +667,8 @@ impl App {
             editor_drag: false,
             term_press: None,
             msg_drag: false,
+            bars: vec![],
+            bar_drag: None,
             commit_gen: None,
             clipboard: String::new(),
             file_clip: None,
@@ -3479,6 +3493,34 @@ impl App {
         self.hits.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, h)| h.clone())
     }
 
+    /// Press on a scrollbar: jump there and keep dragging. False if not on one.
+    fn bar_press(&mut self, x: u16, y: u16) -> bool {
+        let Some(bar) = self.bars.iter().rev().find(|b| b.rect.contains(Position { x, y })).copied() else { return false };
+        // A terminal's program owns its mouse.
+        if matches!(self.hit_at(x, y), Some(Hit::TermText(..))) {
+            return false;
+        }
+        if let Some(p) = self.pane_of(x, y) {
+            self.set_focus(p);
+        }
+        self.bar_drag = Some((bar, bar.offset));
+        self.bar_drag_to(y);
+        true
+    }
+
+    /// Scroll the dragged bar's view so its thumb is at row `y`.
+    fn bar_drag_to(&mut self, y: u16) {
+        let Some((bar, cur)) = self.bar_drag else { return };
+        let h = bar.rect.height.max(1) as usize;
+        let max = bar.total.saturating_sub(bar.visible);
+        let row = y.saturating_sub(bar.rect.y).min(bar.rect.height.saturating_sub(1)) as usize;
+        let target = if h <= 1 { 0 } else { row * max / (h - 1) };
+        if target != cur {
+            self.scroll_at(bar.rect.x, bar.rect.y, target as i32 - cur as i32);
+            self.bar_drag = Some((bar, target));
+        }
+    }
+
     fn pane_of(&self, x: u16, y: u16) -> Option<Pane> {
         if let Some(m) = self.maximized {
             return Some(m);
@@ -3508,9 +3550,13 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 let dbl = self.last_click.map(|(t, lx, ly)| t.elapsed() < Duration::from_millis(400) && lx == x && ly == y).unwrap_or(false);
                 self.last_click = Some((Instant::now(), x, y));
+                if self.menu.is_none() && self.dialog.is_none() && !self.help && self.bar_press(x, y) {
+                    return;
+                }
                 self.left_click(x, y, dbl, m.modifiers.contains(KeyModifiers::CONTROL));
             }
             MouseEventKind::Down(MouseButton::Right) => self.right_click(x, y),
+            MouseEventKind::Drag(MouseButton::Left) if self.bar_drag.is_some() => self.bar_drag_to(y),
             MouseEventKind::Drag(MouseButton::Left) if self.editor_drag => self.editor_mouse(x, y, true, false),
             MouseEventKind::Drag(MouseButton::Left) if self.out.dragging => self.output_mouse(y, true, false),
             MouseEventKind::Drag(MouseButton::Left) if self.tab_drag.is_some() => self.drag_tab(x, y),
@@ -3529,6 +3575,7 @@ impl App {
                 None => {}
             },
             MouseEventKind::Up(_) => {
+                self.bar_drag = None;
                 self.editor_drag = false;
                 self.msg_drag = false;
                 if self.term_press.is_some() {
@@ -3547,8 +3594,12 @@ impl App {
             }
             MouseEventKind::ScrollDown if self.help => self.help_scroll += 3,
             MouseEventKind::ScrollUp if self.help => self.help_scroll = self.help_scroll.saturating_sub(3),
-            MouseEventKind::ScrollDown => self.scroll_at(x, y, 3),
-            MouseEventKind::ScrollUp => self.scroll_at(x, y, -3),
+            // Shift or Alt + wheel: a page at a time.
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let fast = m.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+                let step = if fast { self.placed.group_at(x, y).map(|(_, r)| r.height.saturating_sub(4).max(3) as i32).unwrap_or(20) } else { 3 };
+                self.scroll_at(x, y, if m.kind == MouseEventKind::ScrollDown { step } else { -step });
+            }
             _ => self.dirty = false,
         }
     }
@@ -3564,6 +3615,9 @@ impl App {
     }
 
     fn scroll_at(&mut self, x: u16, y: u16, d: i32) {
+        if d == 0 {
+            return;
+        }
         if self.menu.is_some() || self.dialog.is_some() {
             return;
         }
