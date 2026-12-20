@@ -4,14 +4,14 @@
 
 ![revisor: a change under review, then a pull request: its thread opens under the line, gets a reply and is resolved](docs/demo.gif)
 
-Agents write code faster than we can read it. The hard part is no longer writing, it is
-checking: what changed, where, and is it right. IDEs are built for typing code, and git
+Agents write code faster than we can read it. **The hard part is no longer writing, it is
+checking: what changed, where, and is it right.** IDEs are built for typing code, and git
 TUIs show one repository at a time.
 
-revisor is built for the review. Your agent runs in one pane, its changes show up in the
+**revisor is built for the review.** Your agent runs in one pane, its changes show up in the
 others, and you go through them file by file until everything is checked.
 
-It is not an IDE and does not want to be one. It is not an editor either: you can fix a
+**It is not an IDE and does not want to be one.** It is not an editor either: you can fix a
 line where you read it, but for real editing you keep your own editor.
 
 ## What it does
@@ -23,11 +23,9 @@ line where you read it, but for real editing you keep your own editor.
 - **Your agent, beside the review.** Claude Code, Codex, OpenCode, Antigravity or any
   CLI. Files it touches are marked, `Ctrl+click` opens its `file:line` links, and
   `Alt+A` sends it a comment on the lines you selected.
-- **Pull and merge requests.** GitHub and GitLab, gitlab.com and your company's
-  instance side by side. Each thread sits under its line in the diff: read it, reply,
+- **Pull and merge requests.** GitHub and GitLab, also multiple gitlab instances side by side.
+  Each thread sits under its line in the diff: read it, reply,
   resolve, or start one on the lines you selected. Approve or request changes.
-- **It works both ways.** Through MCP the agent opens the diffs it wants you to check,
-  and writes the commit message into the commit box when you ask it to.
 - **The rest you need around it.** Git Graph, file tree, search, terminals, a layout
   you arrange by dragging, 23 themes.
 
