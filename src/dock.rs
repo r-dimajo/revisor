@@ -165,12 +165,22 @@ impl Placed {
     }
 }
 
+/// Where a closed view was, by the views around it (group ids change).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Spot {
+    /// A tab of the group that holds this view.
+    Tab(View),
+    /// Its own group, on `side` of the one holding this view, taking `size`
+    /// (a fraction) of their split.
+    Beside(View, Side, f32),
+}
+
 #[derive(Clone, Debug)]
 pub struct Dock {
     pub root: Node,
     next_id: u32,
-    /// Group each closed view was in, to reopen it there.
-    home: Vec<(View, u32)>,
+    /// Where each closed view was, to reopen it there.
+    home: Vec<(View, Spot)>,
     /// The left column while hidden (Ctrl+B), with its size.
     stash: Option<(f32, Node)>,
 }
@@ -306,9 +316,14 @@ impl Dock {
         if self.groups().len() == 1 && g.tabs.len() == 1 {
             return false;
         }
-        let gid = g.id;
-        self.home.retain(|(h, _)| *h != v);
-        self.home.push((v, gid));
+        let spot = match g.tabs.iter().find(|t| **t != v) {
+            Some(t) => Some(Spot::Tab(*t)),
+            None => spot_of(&self.root, g.id),
+        };
+        if let Some(spot) = spot {
+            self.home.retain(|(h, _)| *h != v);
+            self.home.push((v, spot));
+        }
         self.take(v);
         true
     }
@@ -334,8 +349,31 @@ impl Dock {
         if self.activate(v) {
             return;
         }
-        let home = self.home.iter().find(|(h, _)| *h == v).map(|(_, g)| *g);
-        let target = home.filter(|g| self.group(*g).is_some()).or_else(|| default_home(v).and_then(|d| self.group_of(d).map(|g| g.id))).or(near).or_else(|| self.groups().first().map(|g| g.id));
+        let home = self.home.iter().find(|(h, _)| *h == v).map(|(_, s)| *s);
+        match home {
+            Some(Spot::Tab(t)) if self.has(t) => {
+                let gid = self.group_of(t).expect("group").id;
+                let g = self.group_mut(gid).expect("group");
+                g.tabs.push(v);
+                g.active = g.tabs.len() - 1;
+                return;
+            }
+            Some(Spot::Beside(t, side, size)) if self.has(t) => {
+                let id = self.fresh_id();
+                let new = Node::Group(Group { id, tabs: vec![v], active: 0, collapsed: false });
+                let (dir, before) = side_dir(side);
+                if let Err(new) = insert_near(&mut self.root, t, dir, before, size, new) {
+                    let gid = self.group_of(t).expect("group").id;
+                    let sid = self.fresh_id();
+                    split_beside(&mut self.root, gid, side, new, sid);
+                    resize_kid(&mut self.root, id, size);
+                }
+                normalize(&mut self.root);
+                return;
+            }
+            _ => {}
+        }
+        let target = default_home(v).and_then(|d| self.group_of(d).map(|g| g.id)).or(near).or_else(|| self.groups().first().map(|g| g.id));
         let Some(t) = target else { return };
         let g = self.group_mut(t).expect("group");
         g.tabs.push(v);
@@ -463,7 +501,30 @@ impl Dock {
             }
             toml::Value::Table(t)
         }
-        node(&self.root)
+        let mut v = node(&self.root);
+        let closed: Vec<toml::Value> = self
+            .home
+            .iter()
+            .filter(|(h, _)| !self.has(*h))
+            .map(|(h, s)| {
+                let mut t = toml::Table::new();
+                t.insert("view".into(), toml::Value::String(h.key().into()));
+                let (near, how, size) = match s {
+                    Spot::Tab(n) => (*n, "tab", 0.0),
+                    Spot::Beside(n, side, size) => (*n, side_key(*side), *size),
+                };
+                t.insert("near".into(), toml::Value::String(near.key().into()));
+                t.insert("at".into(), toml::Value::String(how.into()));
+                if how != "tab" {
+                    t.insert("size".into(), toml::Value::Float((size as f64 * 1000.0).round() / 1000.0));
+                }
+                toml::Value::Table(t)
+            })
+            .collect();
+        if let (false, toml::Value::Table(t)) = (closed.is_empty(), &mut v) {
+            t.insert("closed".into(), toml::Value::Array(closed));
+        }
+        v
     }
 
     pub fn from_toml(v: &toml::Value) -> Option<Dock> {
@@ -502,6 +563,22 @@ impl Dock {
         }
         let mut seen = vec![];
         d.root = node(v, &mut d, &mut seen, 0)?;
+        for c in v.get("closed").and_then(|x| x.as_array()).into_iter().flatten() {
+            let get = |k: &str| c.get(k).and_then(|x| x.as_str());
+            let (Some(view), Some(near)) = (get("view").and_then(View::from_key), get("near").and_then(View::from_key)) else { continue };
+            let size = c.get("size").and_then(|x| x.as_float()).unwrap_or(0.5).clamp(0.05, 0.95) as f32;
+            let spot = match get("at") {
+                Some("tab") => Spot::Tab(near),
+                Some(s) => match side_from_key(s) {
+                    Some(side) => Spot::Beside(near, side, size),
+                    None => continue,
+                },
+                None => continue,
+            };
+            if !d.has(view) {
+                d.home.push((view, spot));
+            }
+        }
         normalize(&mut d.root);
         d.next_id += 1000;
         Some(d)
@@ -517,6 +594,93 @@ fn default_home(v: View) -> Option<View> {
         View::Changes | View::Terminal => View::Output,
         View::Agents => View::Graph,
     })
+}
+
+fn side_key(s: Side) -> &'static str {
+    match s {
+        Side::Left => "left",
+        Side::Right => "right",
+        Side::Top => "top",
+        Side::Bottom => "bottom",
+    }
+}
+
+fn side_from_key(s: &str) -> Option<Side> {
+    Some(match s {
+        "left" => Side::Left,
+        "right" => Side::Right,
+        "top" => Side::Top,
+        "bottom" => Side::Bottom,
+        _ => return None,
+    })
+}
+
+fn holds(n: &Node, v: View) -> bool {
+    match n {
+        Node::Group(g) => g.tabs.contains(&v),
+        Node::Split { kids, .. } => kids.iter().any(|(_, k)| holds(k, v)),
+    }
+}
+
+fn first_view(n: &Node) -> Option<View> {
+    match n {
+        Node::Group(g) => g.tabs.first().copied(),
+        Node::Split { kids, .. } => kids.iter().find_map(|(_, k)| first_view(k)),
+    }
+}
+
+/// Where group `gid` sits: beside a neighbour in its split, with its share.
+fn spot_of(n: &Node, gid: u32) -> Option<Spot> {
+    let Node::Split { dir, kids, .. } = n else { return None };
+    if let Some(k) = kids.iter().position(|(_, c)| matches!(c, Node::Group(g) if g.id == gid)) {
+        let total: f32 = kids.iter().map(|(s, _)| *s).sum::<f32>().max(0.0001);
+        let size = kids[k].0 / total;
+        // Prefer the next neighbour (we were before it), else the previous one.
+        let (near, before) = match kids.get(k + 1) {
+            Some((_, c)) => (first_view(c)?, true),
+            None => (first_view(&kids.get(k.checked_sub(1)?)?.1)?, false),
+        };
+        let side = match (dir, before) {
+            (Dir::Row, true) => Side::Left,
+            (Dir::Row, false) => Side::Right,
+            (Dir::Col, true) => Side::Top,
+            (Dir::Col, false) => Side::Bottom,
+        };
+        return Some(Spot::Beside(near, side, size));
+    }
+    kids.iter().find_map(|(_, c)| spot_of(c, gid))
+}
+
+/// Insert `new` into the deepest split along `dir` that holds `near`, next to
+/// the kid holding it, taking the fraction `size`. Gives `new` back if there
+/// is no such split.
+fn insert_near(n: &mut Node, near: View, dir: Dir, before: bool, size: f32, new: Node) -> Result<(), Node> {
+    let Node::Split { dir: d, kids, .. } = n else { return Err(new) };
+    let Some(k) = kids.iter().position(|(_, c)| holds(c, near)) else { return Err(new) };
+    let new = match insert_near(&mut kids[k].1, near, dir, before, size, new) {
+        Ok(()) => return Ok(()),
+        Err(new) => new,
+    };
+    if *d != dir {
+        return Err(new);
+    }
+    let total: f32 = kids.iter().map(|(s, _)| *s).sum();
+    let size = size.clamp(0.05, 0.95);
+    let s = total * size / (1.0 - size);
+    kids.insert(if before { k } else { k + 1 }, (s, new));
+    Ok(())
+}
+
+/// Give group `gid` the fraction `size` of its parent split.
+fn resize_kid(n: &mut Node, gid: u32, size: f32) -> bool {
+    let Node::Split { kids, .. } = n else { return false };
+    if let Some(k) = kids.iter().position(|(_, c)| matches!(c, Node::Group(g) if g.id == gid)) {
+        let others: f32 = kids.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, (s, _))| *s).sum();
+        let size = size.clamp(0.05, 0.95);
+        kids[k].0 = others * size / (1.0 - size);
+        return true;
+    }
+    kids.iter_mut().any(|(_, c)| resize_kid(c, gid, size))
 }
 
 fn side_dir(s: Side) -> (Dir, bool) {
@@ -747,10 +911,22 @@ mod tests {
         assert!(!d.has(View::Graph));
         // The right column is now just the changes group.
         assert_eq!(d.place(area()).groups.len(), 3);
+        let before = Dock::standard().place(area());
         d.open(View::Graph, None);
-        // Graph had its own group, which is gone: it joins its default home.
+        // Graph had its own group, which is gone: it comes back as its own
+        // group, above the changes, with the same height.
         assert!(d.shown(View::Graph));
-        assert_eq!(d.group_of(View::Graph).unwrap().tabs, vec![View::Changes, View::Output, View::Terminal, View::Graph]);
+        assert_eq!(d.group_of(View::Graph).unwrap().tabs, vec![View::Graph]);
+        let rect = |p: &Placed, d: &Dock, v| p.groups.iter().find(|(g, _)| d.group(*g).unwrap().tabs.contains(&v)).unwrap().1;
+        let now = d.place(area());
+        let std = Dock::standard();
+        assert_eq!(rect(&now, &d, View::Graph).height, rect(&before, &std, View::Graph).height);
+        assert_eq!(rect(&now, &d, View::Graph).y, rect(&before, &std, View::Graph).y);
+        // It is remembered across a restart too.
+        d.close(View::Graph);
+        let mut saved = Dock::from_toml(&d.to_toml()).unwrap();
+        saved.open(View::Graph, None);
+        assert_eq!(saved.group_of(View::Graph).unwrap().tabs, vec![View::Graph]);
         // Closing a tab of a group and reopening puts it back in that group.
         d.close(View::Output);
         d.open(View::Output, None);
