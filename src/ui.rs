@@ -151,7 +151,7 @@ fn draw_collapsed(app: &mut App, buf: &mut Buffer, r: Rect, g: &crate::dock::Gro
             if room < 6 {
                 break;
             }
-            let num = format!(" {} ", v.number());
+            let num = format!(" {} ", v.badge());
             let name = format!(" {} ", v.title());
             let w = ((num.width() + 1 + name.width()) as u16).min(room);
             let tr = Rect { x, y, width: w, height: 1 };
@@ -177,7 +177,7 @@ fn draw_collapsed(app: &mut App, buf: &mut Buffer, r: Rect, g: &crate::dock::Gro
                 break;
             }
             // Its number, a divider, then its name downwards.
-            let text: Vec<String> = [v.number().to_string(), "·".to_string()].into_iter().chain(v.title().chars().map(|c| if c == ' ' { " ".to_string() } else { c.to_string() })).collect();
+            let text: Vec<String> = [v.badge(), "·".to_string()].into_iter().chain(v.title().chars().map(|c| if c == ' ' { " ".to_string() } else { c.to_string() })).collect();
             let n = (text.len() as u16).min(inner.bottom().saturating_sub(y));
             let tr = Rect { x: r.x, y, width: r.width, height: n };
             let st = name_st(app, tr);
@@ -219,7 +219,7 @@ fn group_frame(app: &mut App, buf: &mut Buffer, r: Rect, tabs: &[Pane], active: 
         }
         let sx = x;
         let nst = if is_active && focused { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim).add_modifier(Modifier::BOLD) };
-        x += put(buf, x, y, 3, &format!(" {} ", v.number()), nst);
+        x += put(buf, x, y, 3, &format!(" {} ", v.badge()), nst);
         let l = label(v, if is_active && level == 2 { 1 } else { level });
         if !l.is_empty() {
             let w = l.width() as u16 + 2;
@@ -356,7 +356,7 @@ fn compute_areas(app: &mut App, area: Rect) -> Areas {
     for (gid, r) in app.placed.groups.clone() {
         if let Some(g) = app.dock.group(gid) {
             let v = g.view();
-            a.views[v.number() as usize - 1] = r;
+            a.views[v.index()] = r;
         }
     }
     a.repos = a.of(Pane::Repos);
@@ -429,6 +429,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             Pane::Explorer => draw_explorer(app, buf, r, &th),
             Pane::Search => draw_search(app, buf, r, &th),
             Pane::Terminal | Pane::Agents => draw_sessions(app, buf, r, &th, v),
+            Pane::Pulls => {
+                draw_pulls(app, buf, r, &th);
+                None
+            }
         };
         if app.focus == v {
             cursor = cursor.or(c);
@@ -802,6 +806,265 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
     }
     scrollbar(buf, list, rows.len(), scroll, th);
     cursor
+}
+
+/// The PULL REQUESTS view: the open requests, or the one being reviewed.
+fn draw_pulls(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
+    use crate::app::PrAct;
+    use crate::pulls::Row;
+    let inner = pane_box(app, buf, r, "", "", th);
+    if inner.height < 2 || inner.width < 12 {
+        return;
+    }
+    let focused = app.focus == Pane::Pulls;
+    let Some(id) = app.repo().map(|r| r.id) else {
+        put(buf, inner.x + 1, inner.y, inner.width - 2, "No repository.", fg(th.dim));
+        return;
+    };
+    let w = inner.width;
+    // Nothing yet, or no forge.
+    let (forge, loading, error) = match app.pulls.get(&id) {
+        Some(p) => (p.forge.clone(), p.loading, p.error.clone()),
+        None => (None, true, None),
+    };
+    let forge = match forge {
+        Some(Ok(f)) => f,
+        Some(Err(e)) => {
+            for (k, l) in e.lines().flat_map(|l| wrap(l, w.saturating_sub(2) as usize)).enumerate().take(inner.height as usize) {
+                put(buf, inner.x + 1, inner.y + k as u16, w - 2, &l, fg(if k == 0 { th.fg } else { th.dim }));
+            }
+            return;
+        }
+        None => {
+            put(buf, inner.x + 1, inner.y, w - 2, if loading { "Loading…" } else { "" }, fg(th.dim));
+            return;
+        }
+    };
+    // Lay the rows out for this width (thread notes wrap).
+    if let Some(rv) = app.pulls.get_mut(&id).and_then(|p| p.open.as_mut()) {
+        rv.width = w;
+    }
+    let rows = app.pr_rows();
+    let open = app.pulls.get(&id).is_some_and(|p| p.open.is_some());
+    // Header: where the requests come from.
+    let mut list = inner;
+    if !open {
+        let head = format!("{}  ", forge.label());
+        put_trunc(buf, inner.x + 1, inner.y, w.saturating_sub(6), &head, fg(th.dim));
+        let rb = Rect { x: inner.right().saturating_sub(4), y: inner.y, width: 3, height: 1 };
+        let st = if hovered(app, rb) { Style::new().fg(th.fg).bg(th.hover) } else { fg(th.dim) };
+        put(buf, rb.x, rb.y, 3, if loading { " … " } else { " ↻ " }, st);
+        app.hits.push((rb, Hit::PrAct(PrAct::Refresh)));
+        list = Rect { y: inner.y + 1, height: inner.height - 1, ..inner };
+        if let Some(e) = &error {
+            let lines: Vec<String> = e.lines().flat_map(|l| wrap(l, w.saturating_sub(2) as usize)).take(list.height as usize).collect();
+            for (k, l) in lines.iter().enumerate() {
+                put(buf, inner.x + 1, list.y + k as u16, w - 2, l, fg(if k == 0 { th.red } else { th.dim }));
+            }
+            let n = lines.len() as u16 + 1;
+            list = Rect { y: list.y + n, height: list.height.saturating_sub(n), ..list };
+        } else if rows.is_empty() && !loading {
+            put(buf, inner.x + 1, list.y, w - 2, &format!("No open {}s.", forge.kind.noun()), fg(th.dim));
+        }
+    }
+    let (sel, scroll0) = match app.pulls.get(&id) {
+        Some(p) => match &p.open {
+            Some(rv) => (rv.sel, rv.scroll),
+            None => (p.sel, p.scroll),
+        },
+        None => (0, 0),
+    };
+    let h = list.height as usize;
+    let scroll = follow(sel, scroll0, h, rows.len());
+    if let Some(p) = app.pulls.get_mut(&id) {
+        match p.open.as_mut() {
+            Some(rv) => rv.scroll = scroll,
+            None => p.scroll = scroll,
+        }
+    }
+    let p = app.pulls.get(&id).expect("pulls");
+    let rv = p.open.as_ref();
+    let mut buttons: Vec<(Rect, &str, PrAct)> = vec![];
+    let mut hits: Vec<(Rect, Hit)> = vec![];
+    for (vi, row) in rows.iter().enumerate().skip(scroll).take(h) {
+        let y = list.y + (vi - scroll) as u16;
+        let rr = Rect { x: list.x, y, width: w.saturating_sub(1), height: 1 };
+        let is_sel = vi == sel;
+        if is_sel {
+            fill(buf, rr, Style::new().bg(if focused { th.sel_bg } else { th.sel_dim }));
+        } else if hovered(app, rr) {
+            fill(buf, rr, Style::new().bg(th.hover));
+        }
+        hits.push((rr, Hit::PrRow(vi)));
+        let x0 = rr.x + 1;
+        let tw = rr.width.saturating_sub(1);
+        match row {
+            Row::Pr(k) => {
+                let pr = &p.list[*k];
+                // The title matters most: the author gets what is left, up to a third.
+                let when = crate::forge::ago(&pr.updated);
+                let room = (tw / 3).saturating_sub(when.width() as u16 + 4) as usize;
+                let author: String = if pr.author.width() > room { format!("{}…", pr.author.chars().take(room.saturating_sub(1)).collect::<String>()) } else { pr.author.clone() };
+                let right = if room >= 3 { format!(" {author} · {when}") } else { format!(" {when}") };
+                let rw = right.width() as u16;
+                let mut x = x0;
+                let opening = p.opening == Some(pr.number);
+                x += put(buf, x, y, tw, &format!("{}{} ", forge.kind.sigil(), pr.number), bold(if opening { th.yellow } else { th.accent }));
+                if pr.draft {
+                    x += put(buf, x, y, 6, "Draft ", fg(th.dim));
+                }
+                put_trunc(buf, x, y, (rr.right().saturating_sub(rw + 1)).saturating_sub(x), &pr.title, fg(th.fg));
+                put_trunc(buf, rr.right().saturating_sub(rw), y, rw, &right, fg(th.dim));
+            }
+            Row::Title => {
+                let rv = rv.expect("open");
+                let back = Rect { x: x0, y, width: 2, height: 1 };
+                put(buf, x0, y, 2, "← ", bold(if hovered(app, back) { th.accent } else { th.dim }));
+                hits.push((back, Hit::PrAct(PrAct::Back)));
+                let t = format!("{}{} {}", forge.kind.sigil(), rv.o.pr.number, rv.o.pr.title);
+                put_trunc(buf, x0 + 2, y, tw.saturating_sub(2), &t, bold(th.fg));
+            }
+            Row::Meta => {
+                let rv = rv.expect("open");
+                let pr = &rv.o.pr;
+                let mut x = x0 + 2;
+                x += put_trunc(buf, x, y, rr.right().saturating_sub(x), &pr.source, fg(th.blue));
+                x += put(buf, x, y, 3, " → ", fg(th.dim));
+                x += put_trunc(buf, x, y, rr.right().saturating_sub(x), &pr.target, fg(th.blue));
+                let tail = format!(" · {} · {}{}", pr.author, crate::forge::ago(&pr.updated), if pr.draft { " · Draft" } else { "" });
+                put_trunc(buf, x, y, rr.right().saturating_sub(x), &tail, fg(th.dim));
+            }
+            Row::Actions => {
+                let rv = rv.expect("open");
+                if let Some(b) = &rv.busy {
+                    put_trunc(buf, x0 + 2, y, tw.saturating_sub(2), &format!("{b}…"), fg(th.yellow));
+                } else {
+                    let mut x = x0 + 1;
+                    for (label, a) in [("✓ Approve", PrAct::Approve), ("✗ Request changes", PrAct::RequestChanges), ("💬 Comment", PrAct::Comment), ("↗ Open", PrAct::Browser), ("↻", PrAct::Refresh)] {
+                        let bw = label.width() as u16 + 2;
+                        if x + bw > rr.right() {
+                            break;
+                        }
+                        buttons.push((Rect { x, y, width: bw, height: 1 }, label, a));
+                        x += bw + 1;
+                    }
+                }
+            }
+            Row::Section(name, info) => {
+                let mut x = x0;
+                x += put(buf, x, y, tw, &format!("{} ", name.to_uppercase()), bold(th.fg));
+                x += put_trunc(buf, x, y, rr.right().saturating_sub(x), info, fg(th.dim));
+                for cx in (x + 1)..rr.right() {
+                    put(buf, cx, y, 1, "─", fg(th.border));
+                }
+            }
+            Row::Empty(t) => {
+                put_trunc(buf, x0 + 2, y, tw.saturating_sub(2), t, fg(th.faint));
+            }
+            Row::Thread(t) => {
+                let rv = rv.expect("open");
+                let th_ = &rv.threads[*t];
+                let mut x = x0 + 2;
+                let open_t = rv.expanded.contains(t);
+                // On lines: an arrow to the file; about the request: fold.
+                let arrow = if th_.path.is_some() { "↳ " } else if open_t { "⌄ " } else { "› " };
+                x += put(buf, x, y, 2, arrow, fg(th.dim));
+                let (mark, mc) = if !th_.resolvable {
+                    ("○", th.dim)
+                } else if th_.resolved {
+                    ("✓", th.green)
+                } else {
+                    ("●", th.yellow)
+                };
+                x += put(buf, x, y, 2, &format!("{mark} "), bold(mc));
+                if let Some(p) = &th_.path {
+                    let name = p.rsplit('/').next().unwrap_or(p);
+                    let at = match th_.line {
+                        Some(l) => format!("{name}:{}{l} ", if th_.old_side { "−" } else { "" }),
+                        None => format!("{name} "),
+                    };
+                    x += put_trunc(buf, x, y, rr.right().saturating_sub(x).min(30), &at, fg(th.blue));
+                }
+                let first = th_.notes.first();
+                let who = first.map(|n| n.author.clone()).unwrap_or_default();
+                x += put_trunc(buf, x, y, rr.right().saturating_sub(x), &format!("{who} "), bold(th.fg));
+                let more = th_.notes.len().saturating_sub(1);
+                let tail = if more > 0 { format!(" +{more}") } else { String::new() };
+                // Expanded, the notes below say it all.
+                let body = if open_t { format!("{} comment{}", th_.notes.len(), if th_.notes.len() == 1 { "" } else { "s" }) } else { first.map(|n| n.body.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string()).unwrap_or_default() };
+                let bw = rr.right().saturating_sub(x + tail.width() as u16);
+                put_trunc(buf, x, y, bw, &body, fg(if th_.resolved { th.dim } else { th.fg }));
+                put(buf, rr.right().saturating_sub(tail.width() as u16), y, tail.width() as u16, &tail, fg(th.dim));
+            }
+            Row::Note(_, text, header) => {
+                let ind = 6;
+                put(buf, x0 + ind - 2, y, 1, "│", fg(th.border));
+                let st = if *header { bold(th.accent) } else { fg(th.fg) };
+                put_trunc(buf, x0 + ind, y, tw.saturating_sub(ind), text, st);
+            }
+            Row::ThreadActions(t) => {
+                let rv = rv.expect("open");
+                let th_ = &rv.threads[*t];
+                let ind = 6;
+                put(buf, x0 + ind - 2, y, 1, "╰", fg(th.border));
+                let mut x = x0 + ind;
+                let mut acts = vec![("↩ Reply", PrAct::Reply(*t))];
+                if th_.resolvable {
+                    acts.push((if th_.resolved { "↺ Reopen" } else { "✓ Resolve" }, PrAct::Resolve(*t)));
+                }
+                for (label, a) in acts {
+                    let bw = label.width() as u16 + 2;
+                    if x + bw > rr.right() {
+                        break;
+                    }
+                    buttons.push((Rect { x, y, width: bw, height: 1 }, label, a));
+                    x += bw + 1;
+                }
+            }
+            Row::Dir(path, label, depth) => {
+                let rv = rv.expect("open");
+                put_folder(buf, x0 + 3 + depth * 2, y, tw.saturating_sub(3 + depth * 2), label, rv.collapsed.contains(path), th);
+            }
+            Row::File(k, depth) => {
+                let rv = rv.expect("open");
+                let f = &rv.o.details.files[*k];
+                let reviewed = rv.reviewed.contains(&f.path);
+                let cb = Rect { x: rr.x, y, width: 3, height: 1 };
+                let st = if reviewed { bold(th.green) } else if hovered(app, cb) { bold(th.fg) } else { fg(th.faint) };
+                put(buf, rr.x + 1, y, 1, if reviewed { "✓" } else { "☐" }, st);
+                hits.push((cb, Hit::PrCheck(vi)));
+                let sc = theme::status_color(f.code);
+                let mut ns = fg(sc);
+                if f.code == 'D' {
+                    ns = ns.add_modifier(Modifier::CROSSED_OUT);
+                }
+                if reviewed {
+                    ns = ns.add_modifier(Modifier::DIM);
+                }
+                let tree = app.tree_view;
+                let stats = match (f.added, f.deleted) {
+                    (Some(a), Some(d)) => format!("+{a} −{d} "),
+                    _ => String::new(),
+                };
+                let n_threads = rv.on_file(&f.path).len();
+                let talk = if n_threads > 0 { format!("💬{n_threads} ") } else { String::new() };
+                let right = format!("{talk}{stats}{}", f.code);
+                let rw = right.width() as u16;
+                let x = x0 + 2 + if tree { depth * 2 + 2 } else { 0 };
+                put_file(buf, x, y, rr.right().saturating_sub(x + rw + 1), &f.path, !tree, ns, th);
+                put(buf, rr.right().saturating_sub(rw), y, rw, &right, fg(th.dim));
+                put(buf, rr.right().saturating_sub(1), y, 1, &f.code.to_string(), bold(sc));
+            }
+        }
+    }
+    app.hits.extend(hits);
+    for (br, label, a) in buttons {
+        let st = if hovered(app, br) { Style::new().fg(th.fg).bg(th.hover).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim) };
+        fill(buf, br, st);
+        put(buf, br.x + 1, br.y, br.width.saturating_sub(2), label, st);
+        app.hits.push((br, Hit::PrAct(a)));
+    }
+    scrollbar(buf, list, rows.len(), scroll, th);
 }
 
 /// Draw a file name with its icon. In list mode the directory follows, dimmed.
@@ -1573,7 +1836,18 @@ fn draw_file_tabs(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
 fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: u16, th: &Theme, areas: &mut Areas) -> Option<(u16, u16)> {
     use crate::editor::{Mark, VRow, disp_col};
     let focused = app.focus == Pane::Changes;
+    // Lines with review threads, when this is a file of the open request,
+    // and the threads themselves, shown under their lines.
+    let talk = app.pr_line_threads();
+    let inline_w = app.editor.as_ref().map(|e| e.view_w as u16).filter(|w| *w > 20).unwrap_or(80);
+    let inline = app.pr_inline_rows(inline_w);
+    let threads: Vec<crate::forge::Thread> = app.repo().and_then(|r| app.pulls.get(&r.id)).and_then(|p| p.open.as_ref()).map(|rv| rv.threads.clone()).unwrap_or_default();
+    let compose = app.compose.clone();
+    let composing = app.editing == crate::app::Editing::Compose && focused;
+    let mut inline_hits: Vec<(Rect, Hit)> = vec![];
+    let mut compose_cursor = None;
     let ed = app.editor.as_mut()?;
+    ed.set_notes(inline.iter().map(|(l, v)| (*l, v.len() as u16)).collect());
     ed.refresh_diff();
     ed.hl_pending = false;
     ed.hl_deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(30));
@@ -1679,6 +1953,9 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
                     None => (" ", th.fg),
                 };
                 put(buf, body.x + digits + 1, y, 1, glyph, fg(c));
+                if let Some(resolved) = talk.get(&(i + 1)) {
+                    put(buf, body.x + digits, y, 1, if *resolved { "✓" } else { "●" }, bold(if *resolved { th.green } else { th.yellow }));
+                }
                 // Find matches and selection backgrounds.
                 let line = ed.lines[i].clone();
                 let col_of = |b: usize| disp_col(&line, line[..b].chars().count(), ed.tabw);
@@ -1713,6 +1990,82 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
                 let line = ed.base.as_ref().and_then(|b| b.get(o)).cloned().unwrap_or_default();
                 let spans = ed.base_spans(o).to_vec();
                 put_code(buf, text.x, y, text.width, &line, &spans, ed.hscroll, ed.tabw, true);
+            }
+            VRow::Note(l, k) => {
+                let Some(irow) = inline.get(&l).and_then(|v| v.get(k as usize)) else { continue };
+                // A box under the line, indented past the gutter.
+                let bx = Rect { x: text.x + 1, y, width: text.width.saturating_sub(2), height: 1 };
+                bg(buf, bx, th.sel_dim);
+                put(buf, bx.x, y, 1, "│", fg(th.accent));
+                let x0 = bx.x + 2;
+                let w = bx.width.saturating_sub(3);
+                let btn = |buf: &mut Buffer, hits: &mut Vec<(Rect, Hit)>, x: u16, label: &str, a: crate::app::IAct| -> u16 {
+                    let bw = label.width() as u16 + 2;
+                    let r = Rect { x, y, width: bw, height: 1 };
+                    put(buf, x, y, bw, &format!(" {label} "), Style::new().fg(th.fg).bg(th.sel_bg));
+                    hits.push((r, Hit::Inline(a)));
+                    bw + 1
+                };
+                let state = |t: &crate::forge::Thread| if !t.resolvable { ("○", th.dim) } else if t.resolved { ("✓", th.green) } else { ("●", th.yellow) };
+                match irow {
+                    crate::pulls::IRow::Folded(t) => {
+                        let Some(tr) = threads.get(*t) else { continue };
+                        let (m, c) = state(tr);
+                        let first = tr.notes.first();
+                        let mut x = x0;
+                        x += put(buf, x, y, 2, "▸ ", fg(th.dim));
+                        x += put(buf, x, y, 2, &format!("{m} "), bold(c));
+                        x += put_trunc(buf, x, y, (x0 + w).saturating_sub(x), &format!("{} ", first.map(|n| n.author.as_str()).unwrap_or("")), bold(th.fg));
+                        let more = tr.notes.len().saturating_sub(1);
+                        let tail = if more > 0 { format!(" +{more}") } else { String::new() };
+                        let body = first.and_then(|n| n.body.lines().find(|l| !l.trim().is_empty())).unwrap_or("");
+                        put_trunc(buf, x, y, (x0 + w).saturating_sub(x + tail.width() as u16), body, fg(th.dim));
+                        put(buf, (x0 + w).saturating_sub(tail.width() as u16), y, tail.width() as u16, &tail, fg(th.dim));
+                        inline_hits.push((bx, Hit::Inline(crate::app::IAct::Toggle(*t))));
+                    }
+                    crate::pulls::IRow::Head(t) => {
+                        let Some(tr) = threads.get(*t) else { continue };
+                        let (m, c) = state(tr);
+                        let mut x = x0;
+                        x += put(buf, x, y, 2, "▾ ", fg(th.dim));
+                        x += put(buf, x, y, 2, &format!("{m} "), bold(c));
+                        let what = match (tr.resolvable, tr.resolved) {
+                            (true, true) => "Resolved",
+                            (true, false) => "Unresolved",
+                            _ => "Comment",
+                        };
+                        let n = tr.notes.len();
+                        put_trunc(buf, x, y, (x0 + w).saturating_sub(x), &format!("{what} · {n} comment{}", if n == 1 { "" } else { "s" }), fg(th.dim));
+                        inline_hits.push((bx, Hit::Inline(crate::app::IAct::Toggle(*t))));
+                    }
+                    crate::pulls::IRow::Text(_, s, header) => {
+                        put_trunc(buf, x0, y, w, s, if *header { bold(th.accent) } else { fg(th.fg) });
+                    }
+                    crate::pulls::IRow::Actions(t) => {
+                        let Some(tr) = threads.get(*t) else { continue };
+                        let mut x = x0;
+                        x += btn(buf, &mut inline_hits, x, "↩ Reply", crate::app::IAct::Reply(*t));
+                        if tr.resolvable {
+                            x += btn(buf, &mut inline_hits, x, if tr.resolved { "↺ Reopen" } else { "✓ Resolve" }, crate::app::IAct::Resolve(*t));
+                        }
+                        btn(buf, &mut inline_hits, x, "▴ Hide", crate::app::IAct::Toggle(*t));
+                    }
+                    crate::pulls::IRow::Compose => {
+                        let Some(c) = &compose else { continue };
+                        let fr = Rect { x: x0, y, width: w, height: 1 };
+                        let placeholder = if c.thread.is_some() { "Write a reply" } else { "Write a review comment" };
+                        if let Some(pos) = input_line(buf, fr, &c.edit, placeholder, composing, th) {
+                            compose_cursor = Some(pos);
+                        }
+                        inline_hits.push((fr, Hit::Inline(crate::app::IAct::Focus)));
+                    }
+                    crate::pulls::IRow::Hint => {
+                        let mut x = x0;
+                        x += btn(buf, &mut inline_hits, x, if compose.as_ref().is_some_and(|c| c.thread.is_some()) { "↩ Reply" } else { "💬 Comment" }, crate::app::IAct::Send);
+                        x += btn(buf, &mut inline_hits, x, "Cancel", crate::app::IAct::Cancel);
+                        put_trunc(buf, x, y, (x0 + w).saturating_sub(x), "Enter sends · Esc cancels", fg(th.faint));
+                    }
+                }
             }
             VRow::Fold(_, len) => {
                 bg(buf, Rect { width: rr.width.saturating_sub(1), ..rr }, th.sel_dim);
@@ -1750,6 +2103,7 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
                     None => continue,
                 },
                 VRow::Fold(..) => continue,
+                VRow::Note(..) => th.accent,
             };
             if let Some(cell) = buf.cell_mut(Position { x, y: body.y + (v * h / total) as u16 }) {
                 cell.set_fg(c);
@@ -1778,6 +2132,10 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
     ed.hl_deadline = None;
     areas.editor_text = text;
     app.hits.push((Rect { x: body.x, width: body.width.saturating_sub(1), ..body }, Hit::EditorText));
+    // Threads under lines: their buttons win over the text.
+    for (r, h) in inline_hits {
+        app.hits.push((r, h));
+    }
     for (rect, label, a) in hunk_btns {
         let st = if hovered(app, rect) { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_bg).add_modifier(Modifier::BOLD) };
         fill(buf, rect, st);
@@ -1789,6 +2147,9 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
         fill(buf, rect, st);
         put(buf, rect.x + 1, rect.y, rect.width.saturating_sub(2), &label, st);
         app.hits.push((rect, hit));
+    }
+    if composing {
+        return compose_cursor;
     }
     cursor.filter(|_| focused)
 }
@@ -2459,7 +2820,7 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
         x += put(buf, x, r.y, 5, "Alt+", fg(th.dim));
         for v in views {
             let sx = x;
-            let n = v.number();
+            let Some(n) = v.number() else { continue };
             x += put(buf, x, r.y, 2, &format!("{n} "), bold(th.fg));
             let st = if v == app.focus {
                 Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD)
@@ -2472,6 +2833,7 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
             let label: String = v.short().chars().take(per as usize - 1).collect();
             x += put(buf, x, r.y, per, &format!("{label:<w$}", w = per as usize - 1), st);
             app.hits.push((Rect { x: sx, y: r.y, width: x - sx, height: 1 }, Hit::Section(n)));
+            x += 1;
         }
         x += 1;
     }
@@ -2495,6 +2857,7 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
         (Mode::Resize, _) => hints.extend([("hjkl", "Move border", None), ("+ -", "Grow/Shrink", None), ("Tab", "Pane", None), ("c", "Graph columns", None), ("Esc", "Done", Some(B::Done))]),
         (_, Editing::Message) => hints.extend([("Ctrl+Enter", "Commit", None), ("Esc", "Done", None)]),
         (_, Editing::Find) => hints.extend([("Enter", "Next", None), ("↑", "Prev", None), ("Esc", "Close", None)]),
+        (_, Editing::Compose) => hints.extend([("Enter", "Send comment", None), ("Esc", "Cancel", None)]),
         _ if app.editor_focused() => {
             if app.editor.as_ref().is_some_and(|e| !e.readonly()) {
                 hints.push(("Ctrl+S", "Save", Some(B::Save)));
@@ -2739,7 +3102,7 @@ fn draw_dialog(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) -> Optio
 fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
     let sections: &[(&str, &[(&str, &str)])] = &[
         ("Global", &[
-            ("1-9  (Alt+1-9 anywhere)", "Jump: Repos Source Graph Editor Output Files Search Terminal Agents"),
+            ("1-9  (Alt+1-9 anywhere)", "Jump: Repos Source Graph Editor PRs Files Search Terminal Agents"),
             ("Tab / Shift+Tab", "Cycle pane focus"),
             ("Alt+h/j/k/l, Alt+arrows", "Move focus (zellij style)"),
             ("Ctrl+p", "Pane mode: show/hide/move views, side bar, zoom"),
@@ -2801,6 +3164,7 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("double-click label", "Checkout branch"),
         ]),
         ("Editor (4), patch view", &[("e / Enter", "Edit the file at this line"), ("j/k  { }", "Scroll / previous, next hunk")]),
+        ("Pull Requests", &[("Enter", "Open a request · a file's diff · fold a thread"), ("Space", "Mark the file reviewed"), ("a / x", "Reply in the thread · resolve or reopen it"), ("c", "Comment on the request"), ("m", "Menu: approve, request changes, open in browser"), ("Esc", "Back to the list"), ("Alt+M in a file", "New thread under the selected lines, written in place"), ("click a thread in a file", "Fold or unfold it; Reply / Resolve under it")]),
         ("Output", &[("drag / double-click", "Select lines / a command and its output (copies)"), ("y, Ctrl+c", "Copy the selection"), ("m", "Menu: copy last command, copy all, background, clear")]),
         ("Files (6)", &[("w", "Whole workspace / active repository"), ("right-click", "New, cut/copy/paste, rename, delete, copy path"), ("Enter / Space", "Open the file (Enter focuses it) or a folder"), ("h / l", "Close / open folder"), (".  -", "Reveal the open file / close all folders"), ("/", "Search")]),
         ("Search (7)", &[("type", "Search as you type in every repository"), ("Alt+C / W / R / A", "Match case / whole word / regex / all repos"), ("Tab", "Files to include (*.rs, src/**, !*.md)"), ("↓ Enter, n N", "Results, open / next, previous match"), ("v  -", "Tree or list / collapse or expand all")]),

@@ -4,6 +4,8 @@ mod app;
 mod dock;
 mod editor;
 mod explore;
+mod forge;
+mod pulls;
 mod git;
 mod mcp;
 mod graph;
@@ -129,7 +131,11 @@ fn main() -> Result<()> {
         Some(toml::Value::Boolean(false)) => {
             icons::set_style("none");
         }
-        _ => {}
+        // Nerd Font glyphs show as "?" with other fonts, and a terminal program
+        // cannot tell the font: start with icons any font has (`I` picks others).
+        _ => {
+            icons::set_style("dots");
+        }
     }
     if let Some(name) = icons_arg {
         if !icons::set_style(&name) {

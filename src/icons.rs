@@ -13,7 +13,7 @@ use ratatui::style::Color;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const STYLES: [&str; 5] = ["seti", "material", "codicons", "dots", "none"];
-pub const STYLE_DESC: [&str; 5] = ["VSCode Seti, colored", "Material Design, colored", "VSCode minimal, monochrome", "Colored dots, any font", "No icons"];
+pub const STYLE_DESC: [&str; 5] = ["VSCode Seti, colored · needs a Nerd Font", "Material Design, colored · needs a Nerd Font", "VSCode minimal · needs a Nerd Font", "Colored dots, any font (default)", "No icons"];
 
 static STYLE: AtomicU8 = AtomicU8::new(0);
 

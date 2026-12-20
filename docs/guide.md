@@ -75,12 +75,103 @@ commit_instructions = "Conventional Commits, one line, no Co-Authored-By trailer
 
 Add `mcp_add = "…{revisor} mcp"` to an `[[agents]]` entry for other CLIs.
 
+## Pull and merge requests
+
+View `5` lists the open pull requests (GitHub) or merge requests (GitLab) of the
+active repository. Opening one fetches its code with git and shows it like a commit:
+the changed files with reviewed checkboxes, the diff in the editor, and every thread
+(on lines, or about the whole request) with its state. In the editor, each thread
+sits under its line, folded or open (resolved ones start folded): read the
+conversation, reply and resolve right there. `Alt+M` opens a new thread under the
+selected lines, with the box to write it in place (`Enter` sends, `Esc` cancels).
+From the view you can also comment on the whole request, approve and request changes.
+
+The code comes with plain `git fetch`, using the credentials git already has (your
+SSH key or credential helper). Lists, threads and comments go through the forge's API,
+set up below. revisor never stores credentials.
+
+### Setting up GitHub
+
+Install [`gh`](https://cli.github.com) and log in once:
+
+```sh
+gh auth login
+```
+
+That is all: revisor runs `gh api` for every call. Without `gh`, put a token in
+`GH_TOKEN` (or `GITHUB_TOKEN`): a fine-grained token with *Pull requests: read and
+write* on the repositories, or a classic one with the `repo` scope. With no login and
+no token, public repositories are read only, and GitHub allows few anonymous calls an
+hour.
+
+GitHub Enterprise: `gh auth login --hostname github.example.com`. A host whose name
+does not contain `github` needs a `[[forges]]` entry with `kind = "github"` (below).
+
+### Setting up GitLab
+
+Install [`glab`](https://gitlab.com/gitlab-org/cli) and log in for each instance you
+use:
+
+```sh
+glab auth login                                  # gitlab.com
+glab auth login --hostname gitlab.example.com    # your company's GitLab
+```
+
+The token glab asks for needs the `api` scope (`read_api` only lets you read).
+Without `glab`, put a token in an environment variable: `GITLAB_TOKEN` for gitlab.com,
+any name you like for other instances, given as `token_env` in `config.toml`.
+gitlab.com hides threads from anonymous users, so reading them needs a login too.
+
+### Several GitLab instances at once
+
+Nothing to switch: each repository uses the host of its remote (`upstream` first, then
+`origin`, then the others), so one workspace can mix gitlab.com, a company GitLab and
+GitHub. glab keeps one login per host, and revisor asks glab for the right one.
+
+A host whose name contains `gitlab` (or `github`) is recognized by itself. Anything
+else goes in `~/.config/revisor/config.toml` (Windows: `%APPDATA%\revisor\config.toml`),
+one `[[forges]]` entry per host:
+
+```toml
+# The company GitLab, with glab logged in for it: only the kind is needed.
+[[forges]]
+host = "git.example.com"
+kind = "gitlab"
+
+# Another instance, without glab: a token from an environment variable.
+[[forges]]
+host = "code.client.org"
+kind = "gitlab"
+token_env = "CLIENT_GITLAB_TOKEN"
+
+# Remotes that use an SSH alias from ~/.ssh/config (git@work:group/app.git):
+# `server` is the real host, used for the API, the login and the links.
+[[forges]]
+host = "work"
+server = "gitlab.example.com"
+
+# GitLab served under a path, or on another port: the API address.
+[[forges]]
+host = "intranet.example.com"
+kind = "gitlab"
+api = "https://intranet.example.com/gitlab/api/v4"
+```
+
+If the company uses its own certificate authority, tell glab
+(`glab config set ca_cert /path/to/ca.pem --host git.example.com`) and, for calls made
+with a token, curl (`CURL_CA_BUNDLE=/path/to/ca.pem`).
+
+To check a setup, open view `5` on a repository: the header shows the host and project
+it found. When something is missing, the view says what: no remote it knows, not logged
+in for that host, or the forge's own error.
+
 ## Views and layout
 
-Nine views, each with its number: **1** Repositories, **2** Source Control, **3** Git
-Graph, **4** Editor, **5** Output (every git command revisor runs), **6** Files,
-**7** Search (`git grep`), **8** Terminal (shells, as many as you like, listed on the
-right), **9** Agents.
+Nine views with a number: **1** Repositories, **2** Source Control, **3** Git Graph,
+**4** Editor, **5** Pull Requests, **6** Files, **7** Search (`git grep`), **8**
+Terminal (shells, as many as you like, listed on the right), **9** Agents. Output
+(every git command revisor runs) has no number: it opens by itself on errors, and from
+the menu.
 
 Files, Search, Terminal and Agents work on the whole workspace folder: its repositories
 (with their branch) and the files beside them, like launch scripts or local settings,
@@ -113,6 +204,7 @@ The status bar shows only the modes; `F1` lists every key.
 | Repositories | `[` `]` previous/next · `f` fetch · `p` pull · `P` push · `S` sync |
 | Source Control | `Space` stage/unstage · `r` reviewed · `d` discard · `i` message · `Ctrl+Enter` commit |
 | File view | `Ctrl+PgUp`/`Ctrl+PgDn` previous/next tab · `Ctrl+W` close tab · `Ctrl+S` save · `Alt+V` reviewed & next · `Alt+N`/`Alt+P` next/previous change · `Alt+S`/`Alt+R`/`Alt+U` stage/revert/unstage · `Alt+C` fold · `Alt+X` patch |
+| Pull Requests | `Enter` open · `Space` reviewed · `a` reply · `x` resolve · `c` comment · `m` approve / request changes · `Esc` back · in a file `Alt+M` comments on the selected lines |
 | Search | type to search · `Alt+C` case · `Alt+W` word · `Alt+R` regex · `Tab` files to include |
 | Terminal, Agents | everything goes to the program except `Alt+1`–`9` and `Alt+hjkl` · `Ctrl+click` opens a file:line · Terminal: `Alt+N` new shell, `Alt+W` close, `Alt+,`/`Alt+.` switch |
 
@@ -130,6 +222,9 @@ accent = "#ff2a6d"
 
 `revisor theme-install FILE` adds one, `revisor theme-export NAME` prints one. Settings
 live in `~/.config/revisor/config.toml` (`theme`, `icons`, `editor`, `check_updates`…).
+File icons start as colored dots, which work with any font; with a
+[Nerd Font](https://www.nerdfonts.com) in your terminal, press `I` for the Seti or
+Material icons.
 
 revisor checks GitHub for a new release once a day; `U` installs it in place.
 `check_updates = false` or `REVISOR_NO_UPDATE_CHECK=1` turns that off.

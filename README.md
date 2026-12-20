@@ -2,7 +2,7 @@
 
 **Review what your coding agent wrote, across all your repositories, from the terminal.**
 
-![revisor: four repositories, the Git Graph and a diff under review](docs/screenshot.png)
+![revisor: a change under review, then a pull request: its thread opens under the line, gets a reply and is resolved](docs/demo.gif)
 
 Agents write code faster than we can read it. The hard part is no longer writing, it is
 checking: what changed, where, and is it right. IDEs are built for typing code, and git
@@ -23,6 +23,9 @@ line where you read it, but for real editing you keep your own editor.
 - **Your agent, beside the review.** Claude Code, Codex, OpenCode, Antigravity or any
   CLI. Files it touches are marked, `Ctrl+click` opens its `file:line` links, and
   `Alt+A` sends it a comment on the lines you selected.
+- **Pull and merge requests.** GitHub and GitLab, gitlab.com and your company's
+  instance side by side. Each thread sits under its line in the diff: read it, reply,
+  resolve, or start one on the lines you selected. Approve or request changes.
 - **It works both ways.** Through MCP the agent opens the diffs it wants you to check,
   and writes the commit message into the commit box when you ask it to.
 - **The rest you need around it.** Git Graph, file tree, search, terminals, a layout
@@ -50,6 +53,10 @@ irm https://raw.githubusercontent.com/r-dimajo/revisor/main/install.ps1 | iex
 
 Then run `revisor` in the folder that holds your repositories. It needs `git`. `F1`
 lists the keys. Everything else is in the [guide](docs/guide.md).
+
+For pull and merge requests, log in once with the official CLI: `gh auth login` for
+GitHub, `glab auth login --hostname <host>` for each GitLab instance (or use a token).
+The guide covers [setup, company instances and several GitLabs at once](docs/guide.md#pull-and-merge-requests).
 
 With Rust: `cargo install --locked --git https://github.com/r-dimajo/revisor`.
 

@@ -18,18 +18,36 @@ pub enum View {
     Search,
     Terminal,
     Agents,
+    /// Pull / merge requests of the repository's GitHub or GitLab.
+    Pulls,
 }
 
-pub const VIEWS: [View; 9] = [View::Repos, View::Scm, View::Graph, View::Changes, View::Output, View::Explorer, View::Search, View::Terminal, View::Agents];
+/// Every view: the first nine have the numbers 1-9; Output (read only, it
+/// opens by itself on errors) has none.
+pub const VIEWS: [View; 10] = [View::Repos, View::Scm, View::Graph, View::Changes, View::Pulls, View::Explorer, View::Search, View::Terminal, View::Agents, View::Output];
 
 impl View {
-    /// Number shown in tabs and pressed to jump there (1-9).
-    pub fn number(self) -> u8 {
-        VIEWS.iter().position(|v| *v == self).unwrap_or(0) as u8 + 1
+    /// Position in `VIEWS`.
+    pub fn index(self) -> usize {
+        VIEWS.iter().position(|v| *v == self).unwrap_or(0)
+    }
+
+    /// Number shown in tabs and pressed to jump there (1-9), if it has one.
+    pub fn number(self) -> Option<u8> {
+        let i = self.index();
+        (i < 9).then_some(i as u8 + 1)
+    }
+
+    /// The number as shown in tabs, or a mark for a view without one.
+    pub fn badge(self) -> String {
+        self.number().map(|n| n.to_string()).unwrap_or_else(|| "≡".into())
     }
 
     pub fn from_number(n: u8) -> Option<View> {
-        VIEWS.get((n as usize).checked_sub(1)?).copied()
+        if !(1..=9).contains(&n) {
+            return None;
+        }
+        VIEWS.get(n as usize - 1).copied()
     }
 
     pub fn title(self) -> &'static str {
@@ -43,6 +61,7 @@ impl View {
             View::Search => "SEARCH",
             View::Terminal => "TERMINAL",
             View::Agents => "AGENTS",
+            View::Pulls => "PULL REQUESTS",
         }
     }
 
@@ -58,6 +77,7 @@ impl View {
             View::Search => "Search",
             View::Terminal => "Term",
             View::Agents => "Agents",
+            View::Pulls => "PRs",
         }
     }
 
@@ -72,6 +92,7 @@ impl View {
             View::Search => "search",
             View::Terminal => "terminal",
             View::Agents => "agents",
+            View::Pulls => "pulls",
         }
     }
 
@@ -203,7 +224,7 @@ impl Dock {
             id: 100,
             dir: Dir::Row,
             kids: vec![
-                (0.24, Node::Split { id: 101, dir: Dir::Col, kids: vec![(0.30, g(1, &[View::Repos])), (0.70, g(2, &[View::Scm, View::Explorer, View::Search]))] }),
+                (0.24, Node::Split { id: 101, dir: Dir::Col, kids: vec![(0.30, g(1, &[View::Repos])), (0.70, g(2, &[View::Scm, View::Pulls, View::Explorer, View::Search]))] }),
                 (0.48, Node::Split { id: 102, dir: Dir::Col, kids: vec![(0.62, g(3, &[View::Graph])), (0.38, g(4, &[View::Changes, View::Output, View::Terminal]))] }),
                 (0.28, g(5, &[View::Agents])),
             ],
@@ -593,6 +614,7 @@ fn default_home(v: View) -> Option<View> {
         View::Graph | View::Output => View::Changes,
         View::Changes | View::Terminal => View::Output,
         View::Agents => View::Graph,
+        View::Pulls => View::Scm,
     })
 }
 

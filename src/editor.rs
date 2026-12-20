@@ -86,6 +86,8 @@ pub enum VRow {
     Deleted(usize),
     /// Unchanged lines folded away: (first line, count).
     Fold(usize, usize),
+    /// Row `k` of what is shown under line `l` (a review thread).
+    Note(usize, u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +143,8 @@ pub struct Editor {
     /// Base ranges of the changes as they were when the buffer was last saved.
     settled: Vec<(usize, usize)>,
     pub vrows: Vec<VRow>,
+    /// Rows shown under some lines (review threads): (line, rows).
+    pub notes: Vec<(usize, u16)>,
     /// Index in `vrows` of each buffer line.
     pub line_vrow: Vec<usize>,
     diff_dirty: bool,
@@ -324,6 +328,7 @@ impl Editor {
             deleted_hidden: vec![],
             settled: vec![],
             vrows: vec![],
+            notes: vec![],
             line_vrow: vec![],
             diff_dirty: true,
             inline: true,
@@ -575,6 +580,9 @@ impl Editor {
             if show[i] {
                 self.line_vrow.push(self.vrows.len());
                 self.vrows.push(VRow::Line(i));
+                if let Some(&(_, rows)) = self.notes.iter().find(|(l, _)| *l == i) {
+                    self.vrows.extend((0..rows).map(|k| VRow::Note(i, k)));
+                }
                 i += 1;
             } else {
                 let len = show[i..].iter().take_while(|v| !**v).count();
@@ -604,6 +612,12 @@ impl Editor {
             return vec![true; n];
         }
         let mut show = vec![false; n];
+        // Lines with threads stay in view.
+        for &(l, _) in &self.notes {
+            if l < n {
+                show[l] = true;
+            }
+        }
         for h in &self.hunks {
             let s = h.new_start.saturating_sub(CONTEXT).min(n);
             let e = (h.new_start + h.new_len + CONTEXT).min(n);
@@ -681,6 +695,14 @@ impl Editor {
             s.push_str(eol);
         }
         s
+    }
+
+    /// Set the rows shown under lines; the layout follows when they change.
+    pub fn set_notes(&mut self, notes: Vec<(usize, u16)>) {
+        if notes != self.notes {
+            self.notes = notes;
+            self.diff_dirty = true;
+        }
     }
 
     pub fn refresh_diff_now(&mut self) {

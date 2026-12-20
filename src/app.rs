@@ -166,6 +166,19 @@ pub struct Bar {
     pub offset: usize,
 }
 
+/// Buttons of the PULL REQUESTS view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrAct {
+    Back,
+    Refresh,
+    Browser,
+    Comment,
+    Approve,
+    RequestChanges,
+    Reply(usize),
+    Resolve(usize),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     Pane(Pane),
@@ -193,6 +206,11 @@ pub enum Hit {
     RepoRow(usize),
     AddRepo,
     MsgBox,
+    /// A row of the PULL REQUESTS view; its reviewed checkbox; a button.
+    PrRow(usize),
+    PrCheck(usize),
+    PrAct(PrAct),
+    Inline(IAct),
     /// "_" on a group's border: fold it in place.
     Collapse(u32),
     /// A folded group: open it (on that view, if one was clicked).
@@ -296,6 +314,11 @@ pub enum Msg {
     /// Output of a terminal session (None: it exited).
     Term { id: u64, chunk: crate::term::Chunk },
     Files { stamp: u64, result: Result<crate::explore::Listing, String> },
+    /// The forge of a repository (or why there is none), and its open requests.
+    PrList { repo: u64, result: Result<(crate::forge::Forge, Result<Vec<crate::forge::Pr>, String>), String> },
+    PrOpened { repo: u64, number: u64, result: Result<crate::forge::Opened, String> },
+    PrThreads { repo: u64, number: u64, result: Result<Vec<crate::forge::Thread>, String> },
+    PrDone { repo: u64, number: u64, what: String, result: Result<(), String> },
     Grep { generation: u64, result: Result<(Vec<crate::explore::FileHits>, bool), String> },
     Status { repo: u64, result: Result<Status, String> },
     Log { repo: u64, generation: u64, result: Result<LogData, String> },
@@ -468,6 +491,37 @@ pub enum Editing {
     None,
     Message,
     Find,
+    /// Writing in a review comment box in the editor.
+    Compose,
+}
+
+/// A comment being written in the editor: a reply to a thread, or a new
+/// thread on lines `from..=to` (1-based) of `path`.
+#[derive(Clone, Debug)]
+pub struct Compose {
+    pub thread: Option<usize>,
+    pub path: String,
+    pub from: u32,
+    pub to: u32,
+    pub edit: TextEdit,
+}
+
+impl Compose {
+    /// The line (0-based) the box shows under.
+    pub fn line(&self) -> usize {
+        self.to.saturating_sub(1) as usize
+    }
+}
+
+/// Clicks on a thread shown in the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IAct {
+    Toggle(usize),
+    Reply(usize),
+    Resolve(usize),
+    Focus,
+    Send,
+    Cancel,
 }
 
 pub struct App {
@@ -530,6 +584,10 @@ pub struct App {
     next_session: u64,
     /// Files changed since an agent of the AGENTS view started, per repository.
     pub agent_touched: HashMap<u64, HashSet<String>>,
+    /// PULL REQUESTS view, per repository.
+    pub pulls: HashMap<u64, crate::pulls::Pulls>,
+    /// The review comment being written in the editor.
+    pub compose: Option<Compose>,
     /// Modification time of files saved from revisor's editor: not the agent's doing.
     user_saves: HashMap<(u64, String), std::time::SystemTime>,
     pub explorer: crate::explore::Explorer,
@@ -624,6 +682,8 @@ impl App {
             agents: Default::default(),
             next_session: 1,
             agent_touched: HashMap::new(),
+            pulls: HashMap::new(),
+            compose: None,
             user_saves: HashMap::new(),
             explorer: crate::explore::Explorer {
                 repo_mode: crate::theme::config_get("files_view").and_then(|v| v.as_str().map(|s| s == "repo")).unwrap_or(false),
@@ -732,6 +792,12 @@ impl App {
     /// Periodic work: refresh statuses, expire toasts, animate spinner.
     pub fn tick(&mut self) {
         let now = Instant::now();
+        if self.dock.shown(Pane::Pulls) {
+            let i = self.active;
+            if self.repos.get(i).is_some_and(|r| self.pulls.get(&r.id).is_none_or(|p| !p.loaded && !p.loading)) {
+                self.pulls_load(i);
+            }
+        }
         for i in 0..self.repos.len() {
             let r = &self.repos[i];
             let every = if i == self.active { Duration::from_millis(2000) } else { Duration::from_secs(8) };
@@ -899,6 +965,71 @@ impl App {
                         Some(bytes) => t.feed(&bytes),
                         None => t.exited = true,
                     }
+                }
+            }
+            Msg::PrList { repo, result } => {
+                let p = self.pulls.entry(repo).or_default();
+                p.loading = false;
+                p.loaded = true;
+                match result {
+                    Ok((f, list)) => {
+                        p.forge = Some(Ok(f));
+                        match list {
+                            Ok(list) => {
+                                p.list = list;
+                                p.error = None;
+                                p.sel = p.sel.min(p.list.len().saturating_sub(1));
+                            }
+                            Err(e) => p.error = Some(e),
+                        }
+                    }
+                    Err(e) => p.forge = Some(Err(e)),
+                }
+            }
+            Msg::PrOpened { repo, number, result } => {
+                let Some(i) = self.idx(repo) else { return };
+                let (path, gd) = (self.repos[i].path.clone(), self.repos[i].git_dir.clone());
+                let p = self.pulls.entry(repo).or_default();
+                if p.opening != Some(number) {
+                    return;
+                }
+                p.opening = None;
+                match result {
+                    Ok(o) => {
+                        let key = pr_key(p, number);
+                        p.open = Some(crate::pulls::Review::new(o, &path, &gd, &key));
+                        self.pr_threads(i);
+                    }
+                    Err(e) => {
+                        let d = Dialog::info("Could not open the request", e);
+                        self.dialog = Some(d);
+                    }
+                }
+            }
+            Msg::PrThreads { repo, number, result } => {
+                let Some(rv) = self.pulls.get_mut(&repo).and_then(|p| p.open.as_mut()).filter(|r| r.o.pr.number == number) else { return };
+                rv.threads_loading = false;
+                match result {
+                    Ok(t) => {
+                        rv.threads = t;
+                        rv.threads_err = None;
+                        rv.expanded.retain(|k| *k < rv.threads.len());
+                    }
+                    Err(e) => rv.threads_err = Some(e),
+                }
+            }
+            Msg::PrDone { repo, number, what, result } => {
+                if let Some(rv) = self.pulls.get_mut(&repo).and_then(|p| p.open.as_mut()).filter(|r| r.o.pr.number == number) {
+                    rv.busy = None;
+                }
+                match result {
+                    Ok(()) => {
+                        self.toast(what, false);
+                        if let Some(i) = self.idx(repo) {
+                            self.pr_threads(i);
+                        }
+                    }
+                    Err(e) => self.dialog = Some(Dialog::info("The forge refused it", e)),
                 }
             }
             Msg::CommitMsg { repo, result } => {
@@ -1501,6 +1632,21 @@ impl App {
 
     /// Alt+V in the file view: tick the open file and go to the next one not reviewed.
     fn editor_mark_reviewed(&mut self) {
+        // A file of the open request: its own checkbox, then its next file.
+        if self.pr_file_open() {
+            let path = self.editor.as_ref().map(|e| e.path.clone()).unwrap_or_default();
+            let Some(gd) = self.repo().map(|r| r.git_dir.clone()) else { return };
+            let Some(p) = self.pulls_here_mut() else { return };
+            let Some(n) = p.open.as_ref().map(|rv| rv.o.pr.number) else { return };
+            let key = pr_key(p, n);
+            let rv = p.open.as_mut().expect("open");
+            rv.toggle_reviewed(&gd, &key, &path);
+            if !rv.reviewed.contains(&path) {
+                return self.toast(format!("{path}: no longer reviewed"), false);
+            }
+            self.toast(format!("✓ {path} reviewed"), false);
+            return self.pr_step_file(&path, true, true);
+        }
         let Some(e) = self.editor.as_ref() else { return };
         if !matches!(e.src, Rev::Work | Rev::Index) {
             return self.toast("Only changed files can be marked as reviewed", false);
@@ -2451,6 +2597,11 @@ impl App {
                 }
                 self.find_update(false, 1);
             }
+            Editing::Compose => {
+                if let Some(c) = self.compose.as_mut() {
+                    c.edit.insert_str(&s.replace('\n', " "));
+                }
+            }
             Editing::None => {}
         }
     }
@@ -2502,6 +2653,10 @@ impl App {
             KeyCode::Char(',') if alt => return self.cycle_tab(-1),
             KeyCode::Char('.') if alt => return self.cycle_tab(1),
             _ => {}
+        }
+        // A review comment being written in the editor takes the keys first.
+        if self.editing == Editing::Compose && self.mode == Mode::Normal {
+            return self.compose_key(k);
         }
         if self.editor_focused() && self.mode == Mode::Normal && !self.editor_global_key(&k) {
             return self.editor_key(k);
@@ -2585,6 +2740,7 @@ impl App {
         match self.editing {
             Editing::Message => return self.message_key(k),
             Editing::Find => return self.find_key(k),
+            Editing::Compose => return self.compose_key(k),
             Editing::None => {}
         }
 
@@ -2656,6 +2812,7 @@ impl App {
                 Pane::Explorer => self.explorer_key(k),
                 Pane::Search => self.search_key(k),
                 p @ (Pane::Terminal | Pane::Agents) => self.session_key(p, k),
+                Pane::Pulls => self.pulls_key(k),
             },
         }
     }
@@ -3353,6 +3510,7 @@ impl App {
                 self.output_menu(r.x + 4, r.y + 2);
             }
             Pane::Explorer | Pane::Search | Pane::Terminal | Pane::Agents => {}
+            Pane::Pulls => self.pulls_menu(),
             Pane::Changes if self.show_editor() => {
                 let (x, y) = (self.areas.editor_text.x + 2, self.areas.editor_text.y + 1);
                 self.editor_menu(x, y);
@@ -3682,6 +3840,17 @@ impl App {
                 self.repos_scroll = add(self.repos_scroll, (self.repos.len() + 1).saturating_sub(h));
             }
             Some(p @ (Pane::Explorer | Pane::Search | Pane::Terminal | Pane::Agents)) => self.scroll_view(p, d),
+            Some(Pane::Pulls) => {
+                let n = self.pr_rows().len();
+                let h = self.areas.of(Pane::Pulls).height.saturating_sub(3) as usize;
+                if let Some(p) = self.repo().map(|r| r.id).and_then(|id| self.pulls.get_mut(&id)) {
+                    let s = match p.open.as_mut() {
+                        Some(rv) => &mut rv.scroll,
+                        None => &mut p.scroll,
+                    };
+                    *s = add(*s, n.saturating_sub(h));
+                }
+            }
             None => {}
         }
     }
@@ -3733,6 +3902,13 @@ impl App {
             Hit::RepoRow(i) => self.set_active(i),
             Hit::AddRepo => self.add_repo_dialog(),
             Hit::AskCommitMsg => self.ask_commit_message(),
+            Hit::PrRow(ri) => self.pr_click(ri, dbl),
+            Hit::PrCheck(ri) => {
+                self.pr_set_sel(ri);
+                self.pr_toggle_reviewed(ri);
+            }
+            Hit::PrAct(a) => self.pr_act(a),
+            Hit::Inline(a) => self.inline_act(a),
             Hit::Collapse(gid) => self.toggle_collapse(gid),
             Hit::Expand(gid, v) => {
                 self.toggle_collapse(gid);
@@ -4926,6 +5102,10 @@ impl App {
             return;
         }
         let (repo, path) = (e.repo, e.path.clone());
+        // In a request, the next file is the request's.
+        if self.pr_file_open() {
+            return self.pr_step_file(&path, forward, false);
+        }
         let files = self.review_files();
         if files.is_empty() {
             return self.toast("No changes left to review", false);
@@ -5178,6 +5358,10 @@ impl App {
 
     /// Open the working-tree version of the file shown (from a read-only view).
     fn edit_working_copy(&mut self) {
+        // The working tree is another branch: a request's files are read only.
+        if self.pr_file_open() {
+            return self.toast("Files of a request are read only: check out its branch to edit them", false);
+        }
         let Some(e) = &self.editor else { return };
         let (repo, path, row) = (e.repo, e.path.clone(), e.row);
         let Some(i) = self.idx(repo) else { return };
@@ -5229,11 +5413,18 @@ impl App {
         items.push(hint(item("Show as Patch", |app| app.toggle_patch_view()), "Alt+X"));
         items.push(hint(item("Mark Reviewed, Next File", |app| app.editor_mark_reviewed()), "Alt+V"));
         items.push(hint(item("Comment for the Agent…", |app| app.ask_agent()), "Alt+A"));
+        if self.pr_file_open() {
+            items.push(hint(item("Review Comment…", |app| {
+                app.pr_comment_lines();
+            }), "Alt+M"));
+        }
         items.push(MenuItem::sep());
         items.push(hint(item("Find…", |app| app.editor_open_find()), "Ctrl+F"));
         items.push(hint(item("Go to Line…", |app| app.goto_line_dialog()), "Ctrl+G"));
         if ro {
-            items.push(hint(item("Edit Working Copy", |app| app.edit_working_copy()), "e"));
+            if !self.pr_file_open() {
+                items.push(hint(item("Edit Working Copy", |app| app.edit_working_copy()), "e"));
+            }
         } else {
             items.push(hint(item("Open in External Editor", move |app| app.open_external(dir, repo, abs, line, col)), "Ctrl+O"));
         }
@@ -5354,8 +5545,11 @@ impl App {
         };
         let edits = matches!(code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Backspace | KeyCode::Delete)
             && !(ctrl && matches!(code, KeyCode::Char('c' | 'a' | 'f' | 'g' | 'l' | 'q' | 'w' | 'o' | 's')))
-            && !(alt && matches!(code, KeyCode::Char('n' | 'p' | 'r' | 'd' | 's' | 'u' | 'c' | 'x')));
+            && !(alt && matches!(code, KeyCode::Char('n' | 'p' | 'r' | 'd' | 's' | 'u' | 'c' | 'x' | 'a' | 'v' | 'm')));
         if ro && (edits || (alt && matches!(code, KeyCode::Up | KeyCode::Down))) {
+            if self.pr_file_open() {
+                return self.toast("Files of a request are read only: Alt+M comments on the selected lines", false);
+            }
             return self.toast("Read-only: press e to edit the working copy", false);
         }
         let mut scroll_only = false;
@@ -5417,6 +5611,12 @@ impl App {
             KeyCode::Char('x') if alt => return self.toggle_patch_view(),
             KeyCode::Char('v') if alt => return self.editor_mark_reviewed(),
             KeyCode::Char('a') if alt => return self.ask_agent(),
+            KeyCode::Char('m') if alt => {
+                if !self.pr_comment_lines() {
+                    self.toast("Alt+M comments on a file of the request open in Pull Requests (5)", false);
+                }
+                return;
+            }
             KeyCode::Up if alt => e.move_lines(false),
             KeyCode::Down if alt => e.move_lines(true),
             KeyCode::Char(c) if !ctrl && !alt => e.type_char(c),
@@ -5488,7 +5688,7 @@ impl App {
 
 impl Areas {
     pub fn of(&self, v: Pane) -> Rect {
-        self.views[v.number() as usize - 1]
+        self.views[v.index()]
     }
 }
 
@@ -5500,7 +5700,12 @@ impl App {
 
     /// `[layout]` in config.toml: the dock tree.
     fn load_layout(&mut self) {
-        let Some(toml::Value::Table(t)) = crate::theme::config_get("layout") else { return };
+        let Some(toml::Value::Table(t)) = crate::theme::config_get("layout") else {
+            // A first start: the standard layout has AGENTS already; closing it
+            // later must stick.
+            crate::theme::config_set("agents_docked", toml::Value::Boolean(true));
+            return;
+        };
         if let Some(d) = t.get("dock").and_then(crate::dock::Dock::from_toml) {
             self.dock = d;
             // Layouts saved before the AGENTS view: give it its column, once.
@@ -5743,7 +5948,7 @@ impl App {
             let has = self.dock.has(v);
             let title = v.title();
             let label = format!("{}{}", &title[..1], title[1..].to_lowercase());
-            items.push(MenuItem { checked: Some(has), hint: v.number().to_string(), ..item(label, move |app| app.toggle_pane(v)) });
+            items.push(MenuItem { checked: Some(has), hint: v.number().map(|n| n.to_string()).unwrap_or_default(), ..item(label, move |app| app.toggle_pane(v)) });
         }
         items.push(MenuItem::sep());
         items.push(MenuItem { hint: "Ctrl+B".into(), ..item("Toggle Side Bar", |app| app.toggle_sidebar()) });
@@ -5920,6 +6125,485 @@ impl App {
                 Ok(if out.is_empty() { "No uncommitted changes.".into() } else { format!("[x] = reviewed by the user.\n{out}") })
             }
             _ => Err(format!("unknown tool {tool}")),
+        }
+    }
+
+    // --- pull / merge requests ---------------------------------------------
+
+    /// List the open requests of repository `i` (in the background).
+    pub fn pulls_load(&mut self, i: usize) {
+        let Some(r) = self.repos.get(i) else { return };
+        let (id, path, tx) = (r.id, r.path.clone(), self.tx.clone());
+        let p = self.pulls.entry(id).or_default();
+        if p.loading {
+            return;
+        }
+        p.loading = true;
+        std::thread::spawn(move || {
+            let result = crate::forge::detect(&path).map(|f| {
+                let list = f.list();
+                (f, list)
+            });
+            let _ = tx.send(Msg::PrList { repo: id, result });
+        });
+    }
+
+    fn pulls_here(&self) -> Option<&crate::pulls::Pulls> {
+        self.repo().and_then(|r| self.pulls.get(&r.id))
+    }
+
+    fn pulls_here_mut(&mut self) -> Option<&mut crate::pulls::Pulls> {
+        let id = self.repo()?.id;
+        self.pulls.get_mut(&id)
+    }
+
+    fn forge_here(&self) -> Option<crate::forge::Forge> {
+        self.pulls_here().and_then(|p| p.forge.clone()).and_then(|f| f.ok())
+    }
+
+    pub fn pr_rows(&self) -> Vec<crate::pulls::Row> {
+        use crate::pulls::Row;
+        let Some(p) = self.pulls_here() else { return vec![] };
+        match &p.open {
+            Some(rv) => rv.rows(self.tree_view),
+            None => (0..p.list.len()).map(Row::Pr).collect(),
+        }
+    }
+
+    fn pr_sel(&self) -> usize {
+        self.pulls_here().map(|p| p.open.as_ref().map(|r| r.sel).unwrap_or(p.sel)).unwrap_or(0)
+    }
+
+    fn pr_set_sel(&mut self, ri: usize) {
+        let n = self.pr_rows().len();
+        if let Some(p) = self.pulls_here_mut() {
+            let ri = ri.min(n.saturating_sub(1));
+            match p.open.as_mut() {
+                Some(rv) => rv.sel = ri,
+                None => p.sel = ri,
+            }
+        }
+    }
+
+    /// Fetch request `k` of the list and review it.
+    fn pr_open(&mut self, k: usize) {
+        let i = self.active;
+        let Some(r) = self.repos.get(i) else { return };
+        let (id, path, tx) = (r.id, r.path.clone(), self.tx.clone());
+        let Some(f) = self.forge_here() else { return };
+        let Some(p) = self.pulls.get_mut(&id) else { return };
+        let Some(pr) = p.list.get(k).cloned() else { return };
+        p.opening = Some(pr.number);
+        self.toast(format!("Fetching {}{}…", f.kind.sigil(), pr.number), false);
+        std::thread::spawn(move || {
+            let result = f.open(&path, &pr);
+            let _ = tx.send(Msg::PrOpened { repo: id, number: pr.number, result });
+        });
+    }
+
+    fn pr_threads(&mut self, i: usize) {
+        let Some(r) = self.repos.get(i) else { return };
+        let (id, tx) = (r.id, self.tx.clone());
+        let Some(f) = self.pulls.get(&id).and_then(|p| p.forge.clone()).and_then(|f| f.ok()) else { return };
+        let Some(rv) = self.pulls.get_mut(&id).and_then(|p| p.open.as_mut()) else { return };
+        rv.threads_loading = true;
+        let n = rv.o.pr.number;
+        std::thread::spawn(move || {
+            let result = f.threads(n);
+            let _ = tx.send(Msg::PrThreads { repo: id, number: n, result });
+        });
+    }
+
+    /// Run a write on the forge in the background; `what` is the toast on success.
+    fn pr_write(&mut self, what: &str, f: impl FnOnce(&crate::forge::Forge, &crate::forge::Opened) -> Result<(), String> + Send + 'static) {
+        let Some(forge) = self.forge_here() else { return };
+        let Some(id) = self.repo().map(|r| r.id) else { return };
+        let tx = self.tx.clone();
+        let Some(rv) = self.pulls.get_mut(&id).and_then(|p| p.open.as_mut()) else { return };
+        rv.busy = Some(what.to_string());
+        let o = rv.o.clone();
+        let what = what.to_string();
+        std::thread::spawn(move || {
+            let result = f(&forge, &o);
+            let _ = tx.send(Msg::PrDone { repo: id, number: o.pr.number, what, result });
+        });
+    }
+
+    fn pr_click(&mut self, ri: usize, dbl: bool) {
+        self.pr_set_sel(ri);
+        self.pr_activate(ri, dbl);
+    }
+
+    /// Enter on a row: open a request, a file's diff; fold a thread or a folder.
+    fn pr_activate(&mut self, ri: usize, pin: bool) {
+        use crate::pulls::Row;
+        let rows = self.pr_rows();
+        let Some(row) = rows.get(ri).cloned() else { return };
+        match row {
+            Row::Pr(k) => self.pr_open(k),
+            Row::Thread(t) | Row::Note(t, ..) => {
+                // A thread on lines: to the file, where it is shown open.
+                if self.pr_goto_thread(t) {
+                    return;
+                }
+                if let Some(rv) = self.pulls_here_mut().and_then(|p| p.open.as_mut()) {
+                    if !rv.expanded.remove(&t) {
+                        rv.expanded.insert(t);
+                    }
+                }
+            }
+            Row::Dir(path, ..) => {
+                if let Some(rv) = self.pulls_here_mut().and_then(|p| p.open.as_mut()) {
+                    if !rv.collapsed.remove(&path) {
+                        rv.collapsed.insert(path);
+                    }
+                }
+            }
+            Row::File(k, _) => self.pr_show_file(k, None, pin),
+            Row::Title => self.pr_act(PrAct::Back),
+            _ => {}
+        }
+    }
+
+    /// Open the file of thread `t` at its line, the thread open under it, and
+    /// move there. False for a thread about the whole request (or an outdated
+    /// one whose file left the diff).
+    fn pr_goto_thread(&mut self, t: usize) -> bool {
+        let Some(th) = self.pulls_here().and_then(|p| p.open.as_ref()).and_then(|rv| rv.threads.get(t).cloned()) else { return false };
+        let (Some(path), Some(line)) = (th.path, th.line) else { return false };
+        let Some(k) = self.pulls_here().and_then(|p| p.open.as_ref()).and_then(|rv| rv.o.details.files.iter().position(|f| f.path == path)) else {
+            self.toast(format!("{path} is no longer in the diff"), false);
+            return false;
+        };
+        if let Some(rv) = self.pulls_here_mut().and_then(|p| p.open.as_mut()) {
+            rv.set_inline_open(t, true);
+        }
+        self.pr_show_file(k, Some((line as usize).saturating_sub(1)), true);
+        self.focus_editor();
+        true
+    }
+
+    /// Show the diff of changed file `k` of the open request.
+    fn pr_show_file(&mut self, k: usize, line: Option<usize>, pin: bool) {
+        let i = self.active;
+        let Some(rv) = self.pulls_here().and_then(|p| p.open.as_ref()) else { return };
+        let Some(f) = rv.o.details.files.get(k).cloned() else { return };
+        let target = DiffTarget::Revs { base: Some(rv.o.base.clone()), rev: rv.o.head.clone(), path: f.path.clone(), orig: f.orig.clone() };
+        let sigil = self.forge_here().map(|f| f.kind.sigil()).unwrap_or('#');
+        let title = format!("{} ({sigil}{})", f.path, rv.o.pr.number);
+        self.show_beside(Pane::Changes);
+        self.show_file(i, target, f.code, title, line);
+        if pin {
+            self.pin_tab();
+        }
+    }
+
+    fn pr_toggle_reviewed(&mut self, ri: usize) {
+        use crate::pulls::Row;
+        let Some(Row::File(k, _)) = self.pr_rows().get(ri).cloned() else { return };
+        let Some(gd) = self.repo().map(|r| r.git_dir.clone()) else { return };
+        let Some(p) = self.pulls_here_mut() else { return };
+        let Some(rv) = p.open.as_ref() else { return };
+        let key = pr_key(p, rv.o.pr.number);
+        let rv = p.open.as_mut().expect("open");
+        let Some(path) = rv.o.details.files.get(k).map(|f| f.path.clone()) else { return };
+        rv.toggle_reviewed(&gd, &key, &path);
+    }
+
+    /// The thread of the selected row, if it is in one.
+    fn pr_thread_at_sel(&self) -> Option<usize> {
+        use crate::pulls::Row;
+        match self.pr_rows().get(self.pr_sel())? {
+            Row::Thread(t) | Row::Note(t, ..) | Row::ThreadActions(t) => Some(*t),
+            _ => None,
+        }
+    }
+
+    pub fn pr_act(&mut self, a: PrAct) {
+        let noun = self.forge_here().map(|f| f.kind.noun()).unwrap_or("request");
+        match a {
+            PrAct::Back => {
+                if let Some(p) = self.pulls_here_mut() {
+                    p.open = None;
+                }
+            }
+            PrAct::Refresh => {
+                let i = self.active;
+                if self.pulls_here().is_some_and(|p| p.open.is_some()) {
+                    self.pr_threads(i);
+                } else {
+                    if let Some(p) = self.pulls_here_mut() {
+                        p.loaded = false;
+                    }
+                    self.pulls_load(i);
+                }
+            }
+            PrAct::Browser => {
+                let url = self.pulls_here().and_then(|p| match &p.open {
+                    Some(rv) => Some(rv.o.pr.url.clone()),
+                    None => p.list.get(p.sel).map(|pr| pr.url.clone()).or_else(|| p.forge.clone().and_then(|f| f.ok()).map(|f| f.web())),
+                });
+                if let Some(u) = url {
+                    crate::sessions::open_url(&u);
+                }
+            }
+            PrAct::Comment => {
+                let d = Dialog::new(format!("Comment on the {noun}"), "").text("Comment", "", "Write a comment").ok("Comment", |app, d| {
+                    let body = d.get_text(0);
+                    if body.trim().is_empty() {
+                        return;
+                    }
+                    app.pr_write("Comment posted", move |f, o| f.comment(o.pr.number, &body));
+                });
+                self.dialog = Some(d);
+            }
+            PrAct::Approve | PrAct::RequestChanges => {
+                let (verdict, title, ok, done) = if a == PrAct::Approve {
+                    (crate::forge::Verdict::Approve, format!("Approve the {noun}"), "Approve", "Approved")
+                } else {
+                    (crate::forge::Verdict::RequestChanges, "Request changes".to_string(), "Request changes", "Changes requested")
+                };
+                let mut d = Dialog::new(title, "").text("Comment", "", if a == PrAct::Approve { "Optional" } else { "What should change" }).ok(ok, move |app, d| {
+                    let body = d.get_text(0);
+                    app.pr_write(done, move |f, o| f.review(o.pr.number, verdict, &body));
+                });
+                if a == PrAct::RequestChanges {
+                    d = d.danger();
+                }
+                self.dialog = Some(d);
+            }
+            PrAct::Reply(t) => {
+                let Some(th) = self.pulls_here().and_then(|p| p.open.as_ref()).and_then(|rv| rv.threads.get(t).cloned()) else { return };
+                // A thread on lines: answer it there, in the editor.
+                if let (Some(path), Some(line)) = (th.path.clone(), th.line) {
+                    if let Some(k) = self.pulls_here().and_then(|p| p.open.as_ref()).and_then(|rv| rv.o.details.files.iter().position(|f| f.path == path)) {
+                        self.pr_show_file(k, Some((line as usize).saturating_sub(1)), false);
+                        self.focus_editor();
+                        return self.inline_act(IAct::Reply(t));
+                    }
+                }
+                let place = match (&th.path, th.line) {
+                    (Some(p), Some(l)) => format!("{p}:{l}"),
+                    (Some(p), None) => p.clone(),
+                    _ => format!("the {noun}"),
+                };
+                let last = th.notes.last().map(|n| format!("{}: {}", n.author, n.body.lines().next().unwrap_or(""))).unwrap_or_default();
+                let d = Dialog::new(format!("Reply on {place}"), last).text("Reply", "", "Write a reply").ok("Reply", move |app, d| {
+                    let body = d.get_text(0);
+                    if body.trim().is_empty() {
+                        return;
+                    }
+                    app.pr_write("Reply posted", move |f, o| f.reply(o.pr.number, &th, &body));
+                });
+                self.dialog = Some(d);
+            }
+            PrAct::Resolve(t) => {
+                let Some(th) = self.pulls_here().and_then(|p| p.open.as_ref()).and_then(|rv| rv.threads.get(t).cloned()) else { return };
+                if !th.resolvable {
+                    return self.toast("This thread cannot be resolved", false);
+                }
+                let to = !th.resolved;
+                self.pr_write(if to { "Thread resolved" } else { "Thread reopened" }, move |f, o| f.resolve(o.pr.number, &th, to));
+            }
+        }
+    }
+
+    /// Lines (1-based, new side) of the editor's file that have review threads,
+    /// and whether all of them are resolved.
+    pub fn pr_line_threads(&self) -> HashMap<usize, bool> {
+        let mut out = HashMap::new();
+        if !self.pr_file_open() {
+            return out;
+        }
+        let (Some(ed), Some(rv)) = (self.editor.as_ref(), self.pulls_here().and_then(|p| p.open.as_ref())) else { return out };
+        for t in rv.threads.iter().filter(|t| t.path.as_deref() == Some(ed.path.as_str()) && !t.old_side) {
+            if let Some(l) = t.line {
+                let e = out.entry(l as usize).or_insert(true);
+                *e = *e && t.resolved;
+            }
+        }
+        out
+    }
+
+    /// From file `path` of the open request, show the next (or previous) one;
+    /// `unreviewed`: the next not reviewed yet.
+    fn pr_step_file(&mut self, path: &str, forward: bool, unreviewed: bool) {
+        let Some(rv) = self.pulls_here().and_then(|p| p.open.as_ref()) else { return };
+        let files: Vec<String> = rv.o.details.files.iter().map(|f| f.path.clone()).collect();
+        let n = files.len();
+        let cur = files.iter().position(|p| p == path).unwrap_or(0);
+        let next = (1..n).map(|d| if forward { (cur + d) % n } else { (cur + n - d) % n }).find(|k| !unreviewed || !rv.reviewed.contains(&files[*k]));
+        let Some(k) = next else {
+            return self.toast(if unreviewed { "Every file of the request is reviewed" } else { "No more changes in the request" }, false);
+        };
+        self.pr_show_file(k, None, false);
+        if let Some(e) = self.editor.as_mut().filter(|e| e.path == files[k] && e.base.is_none()) {
+            e.land = Some(forward);
+        }
+        self.focus_editor();
+        self.toast(format!("{} {}", if forward { "▶" } else { "◀" }, files[k]), false);
+    }
+
+    /// The editor shows a file of the request open in Pull Requests.
+    pub fn pr_file_open(&self) -> bool {
+        let (Some(ed), Some(rv)) = (self.editor.as_ref(), self.pulls_here().and_then(|p| p.open.as_ref())) else { return false };
+        matches!(&ed.src, Rev::Commit(h) if *h == rv.o.head)
+    }
+
+    /// Start a thread on the lines selected in the editor (a file of the open request).
+    pub fn pr_comment_lines(&mut self) -> bool {
+        let Some(ed) = self.editor.as_ref() else { return false };
+        let Some(rv) = self.pulls_here().and_then(|p| p.open.as_ref()) else { return false };
+        let Rev::Commit(head) = &ed.src else { return false };
+        if *head != rv.o.head {
+            return false;
+        }
+        let path = ed.path.clone();
+        let old = rv.o.details.files.iter().find(|f| f.path == path).and_then(|f| f.orig.clone());
+        let (from, to) = match ed.selection() {
+            Some((s0, e0)) => (s0.0 as u32 + 1, if e0.1 == 0 && e0.0 > s0.0 { e0.0 as u32 } else { e0.0 as u32 + 1 }),
+            None => (ed.row as u32 + 1, ed.row as u32 + 1),
+        };
+        let _ = old;
+        self.compose = Some(Compose { thread: None, path, from, to, edit: TextEdit::with_text("", false) });
+        self.editing = Editing::Compose;
+        true
+    }
+
+    /// The threads of the editor's file laid out under their lines, for the
+    /// editor's width (empty when it is not a file of the open request).
+    pub fn pr_inline_rows(&self, width: u16) -> std::collections::BTreeMap<usize, Vec<crate::pulls::IRow>> {
+        if !self.pr_file_open() {
+            return Default::default();
+        }
+        let (Some(ed), Some(rv)) = (self.editor.as_ref(), self.pulls_here().and_then(|p| p.open.as_ref())) else { return Default::default() };
+        let compose = self.compose.as_ref().filter(|c| c.path == ed.path).map(|c| (c.thread, c.line()));
+        rv.inline_rows(&ed.path, width, compose)
+    }
+
+    pub fn inline_act(&mut self, a: IAct) {
+        match a {
+            IAct::Toggle(t) => {
+                if let Some(rv) = self.pulls_here_mut().and_then(|p| p.open.as_mut()) {
+                    let open = rv.inline_is_open(t);
+                    rv.set_inline_open(t, !open);
+                }
+            }
+            IAct::Reply(t) => {
+                let Some(th) = self.pulls_here().and_then(|p| p.open.as_ref()).and_then(|rv| rv.threads.get(t).cloned()) else { return };
+                let (Some(path), Some(line)) = (th.path, th.line) else { return };
+                if let Some(rv) = self.pulls_here_mut().and_then(|p| p.open.as_mut()) {
+                    rv.set_inline_open(t, true);
+                }
+                self.compose = Some(Compose { thread: Some(t), path, from: line, to: line, edit: TextEdit::with_text("", false) });
+                self.editing = Editing::Compose;
+            }
+            IAct::Resolve(t) => self.pr_act(PrAct::Resolve(t)),
+            IAct::Focus => {
+                if self.compose.is_some() {
+                    self.set_focus(Pane::Changes);
+                    self.editing = Editing::Compose;
+                }
+            }
+            IAct::Send => self.compose_send(),
+            IAct::Cancel => {
+                self.compose = None;
+                self.editing = Editing::None;
+            }
+        }
+    }
+
+    fn compose_key(&mut self, k: KeyEvent) {
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        match k.code {
+            KeyCode::Esc => self.inline_act(IAct::Cancel),
+            KeyCode::Enter if !alt && !k.modifiers.contains(KeyModifiers::SHIFT) => self.compose_send(),
+            // Alt+1-9 still go to the views; the text waits.
+            KeyCode::Char(c @ '1'..='9') if alt => {
+                self.editing = Editing::None;
+                self.goto_section(c as u8 - b'0');
+            }
+            _ => {
+                if let Some(c) = self.compose.as_mut() {
+                    c.edit.handle_key(&k);
+                }
+            }
+        }
+    }
+
+    fn compose_send(&mut self) {
+        let Some(c) = self.compose.clone() else { return };
+        let body = c.edit.text();
+        if body.trim().is_empty() {
+            return self.toast("Write something first (Esc cancels)", false);
+        }
+        self.compose = None;
+        self.editing = Editing::None;
+        match c.thread {
+            Some(t) => {
+                let Some(th) = self.pulls_here().and_then(|p| p.open.as_ref()).and_then(|rv| rv.threads.get(t).cloned()) else { return };
+                self.pr_write("Reply posted", move |f, o| f.reply(o.pr.number, &th, &body));
+            }
+            None => {
+                let old = self.pulls_here().and_then(|p| p.open.as_ref()).and_then(|rv| rv.o.details.files.iter().find(|f| f.path == c.path).and_then(|f| f.orig.clone()));
+                let (path, from, to) = (c.path, c.from, c.to);
+                self.pr_write("Comment posted", move |f, o| f.new_thread(o, &path, old.as_deref(), from, to, false, &body));
+            }
+        }
+    }
+
+    fn pulls_menu(&mut self) {
+        let r = self.areas.of(Pane::Pulls);
+        let open = self.pulls_here().is_some_and(|p| p.open.is_some());
+        let mut items = vec![];
+        if open {
+            items.push(item("Comment…", |app| app.pr_act(PrAct::Comment)));
+            items.push(item("Approve…", |app| app.pr_act(PrAct::Approve)));
+            items.push(item("Request changes…", |app| app.pr_act(PrAct::RequestChanges)));
+            if let Some(t) = self.pr_thread_at_sel() {
+                items.push(MenuItem::sep());
+                items.push(item("Reply…", move |app| app.pr_act(PrAct::Reply(t))));
+                items.push(item("Resolve / reopen", move |app| app.pr_act(PrAct::Resolve(t))));
+            }
+            items.push(MenuItem::sep());
+        }
+        items.push(item("Open in browser", |app| app.pr_act(PrAct::Browser)));
+        items.push(item("Refresh", |app| app.pr_act(PrAct::Refresh)));
+        if open {
+            items.push(item("Back to the list", |app| app.pr_act(PrAct::Back)));
+        }
+        self.menu = Some(Menu::new(r.x + 4, r.y + 2, items).titled("Pull request"));
+    }
+
+    fn pulls_key(&mut self, k: KeyEvent) {
+        let n = self.pr_rows().len();
+        let sel = self.pr_sel();
+        let page = self.areas.of(Pane::Pulls).height.saturating_sub(4).max(1) as usize;
+        let open = self.pulls_here().is_some_and(|p| p.open.is_some());
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => self.pr_set_sel(sel.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => self.pr_set_sel(sel + 1),
+            KeyCode::PageUp => self.pr_set_sel(sel.saturating_sub(page)),
+            KeyCode::PageDown => self.pr_set_sel(sel + page),
+            KeyCode::Home => self.pr_set_sel(0),
+            KeyCode::End => self.pr_set_sel(n.saturating_sub(1)),
+            KeyCode::Enter => self.pr_activate(sel, true),
+            KeyCode::Char(' ') if open => self.pr_toggle_reviewed(sel),
+            KeyCode::Esc | KeyCode::Backspace if open => self.pr_act(PrAct::Back),
+            KeyCode::Char('r') => self.pr_act(PrAct::Refresh),
+            KeyCode::Char('o') => self.pr_act(PrAct::Browser),
+            KeyCode::Char('c') if open => self.pr_act(PrAct::Comment),
+            KeyCode::Char('a') if open => {
+                if let Some(t) = self.pr_thread_at_sel() {
+                    self.pr_act(PrAct::Reply(t));
+                }
+            }
+            KeyCode::Char('x') if open => {
+                if let Some(t) = self.pr_thread_at_sel() {
+                    self.pr_act(PrAct::Resolve(t));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -6874,5 +7558,13 @@ impl App {
                 let _ = tx.send(Msg::UpdateDone(crate::update::install(&r)));
             });
         }));
+    }
+}
+
+/// Key of a request in the reviewed-marks file: host/project#number.
+fn pr_key(p: &crate::pulls::Pulls, n: u64) -> String {
+    match p.forge.as_ref().and_then(|f| f.as_ref().ok()) {
+        Some(f) => format!("{}/{}#{n}", f.host, f.project),
+        None => format!("#{n}"),
     }
 }
