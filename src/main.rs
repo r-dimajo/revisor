@@ -9,6 +9,7 @@ mod graph;
 mod review;
 mod icons;
 mod syntax;
+mod sessions;
 mod term;
 mod theme;
 mod tree;

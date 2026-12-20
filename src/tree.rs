@@ -22,6 +22,12 @@ struct Node {
 /// Build display rows. In list mode every file is a depth-0 row (sorted by path).
 /// Folders whose path is in `collapsed` hide their content.
 pub fn build(paths: &[&str], tree: bool, collapsed: &HashSet<String>) -> Vec<FRow> {
+    build_with(paths, tree, collapsed, &HashSet::new())
+}
+
+/// Like `build`; folders in `stops` (the repositories of the workspace tree) end
+/// a compacted chain, so they keep a row of their own.
+pub fn build_with(paths: &[&str], tree: bool, collapsed: &HashSet<String>, stops: &HashSet<String>) -> Vec<FRow> {
     if !tree {
         let mut idx: Vec<usize> = (0..paths.len()).collect();
         idx.sort_by(|a, b| paths[*a].cmp(paths[*b]));
@@ -38,25 +44,28 @@ pub fn build(paths: &[&str], tree: bool, collapsed: &HashSet<String>) -> Vec<FRo
         n.files.push((file.to_string(), i));
     }
     let mut out = vec![];
-    walk(&root, "", 0, collapsed, &mut out);
+    walk(&root, "", 0, collapsed, stops, &mut out);
     out
 }
 
-fn walk(n: &Node, prefix: &str, depth: u16, collapsed: &HashSet<String>, out: &mut Vec<FRow>) {
+fn walk(n: &Node, prefix: &str, depth: u16, collapsed: &HashSet<String>, stops: &HashSet<String>, out: &mut Vec<FRow>) {
     for (name, child) in &n.dirs {
         // Compact chains of single-folder directories.
         let mut label = name.clone();
         let mut path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
         let mut node = child;
-        while node.files.is_empty() && node.dirs.len() == 1 {
+        while node.files.is_empty() && node.dirs.len() == 1 && !stops.contains(&path) {
             let (n2, c2) = node.dirs.iter().next().unwrap();
+            if stops.contains(&format!("{path}/{n2}")) {
+                break;
+            }
             label = format!("{label}/{n2}");
             path = format!("{path}/{n2}");
             node = c2;
         }
         out.push(FRow::Dir { path: path.clone(), label, depth });
         if !collapsed.contains(&path) {
-            walk(node, &path, depth + 1, collapsed, out);
+            walk(node, &path, depth + 1, collapsed, stops, out);
         }
     }
     let mut files: Vec<&(String, usize)> = n.files.iter().collect();
@@ -84,5 +93,11 @@ mod tests {
         assert_eq!(r, vec!["docs/x/y/", "  z.md", "src/", "  ui/", "    a.rs", "    b.rs", "  main.rs", "README.md"]);
         let collapsed: HashSet<String> = ["src".to_string()].into();
         assert_eq!(build(&paths, true, &collapsed).len(), 4);
+        // A repository folder keeps a row of its own: no `docs/x/y` chain through it.
+        let stops: HashSet<String> = ["docs/x".to_string()].into();
+        let rows = build_with(&paths, true, &HashSet::new(), &stops);
+        assert!(rows.contains(&FRow::Dir { path: "docs".into(), label: "docs".into(), depth: 0 }));
+        assert!(rows.contains(&FRow::Dir { path: "docs/x".into(), label: "x".into(), depth: 1 }));
+        assert!(rows.contains(&FRow::Dir { path: "docs/x/y".into(), label: "y".into(), depth: 2 }));
     }
 }

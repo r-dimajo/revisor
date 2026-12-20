@@ -43,11 +43,39 @@ revisor ~/work ~/oss/app      # several roots, or a VSCode .code-workspace file
 4. Stage, revert or unstage a single change with `Alt+S` / `Alt+R` / `Alt+U`, then
    commit and push from the same screen.
 
+## Coding agents
+
+**9** Agents runs your coding agent beside the review, in the workspace folder, so it
+sees every repository: Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`),
+OpenCode (`opencode`) or any CLI you add. The first time it asks which one you use;
+revisor remembers it and starts it on every launch. `⇄ Change agent` (or right-click)
+switches.
+
+```toml
+[[agents]]                 # in config.toml
+name = "Aider"
+command = "aider --no-auto-commits"
+```
+
+It is the CLI you installed and signed in to, run in a terminal as any terminal would:
+revisor does not ship, change or talk to it, and never touches its credentials.
+
+- **Ctrl+click** a `file:line` (or a URL) in its output to open it in the Editor.
+- Files the agent changes after it started get a **✦** in Source Control, so you know
+  what to review.
+
 ## Views and layout
 
-Eight views, each with its number: **1** Repositories, **2** Source Control, **3** Git
+Nine views, each with its number: **1** Repositories, **2** Source Control, **3** Git
 Graph, **4** Editor, **5** Output (every git command revisor runs), **6** Files,
-**7** Search (all repositories, `git grep`), **8** Terminal (your `$SHELL` in the repo).
+**7** Search (`git grep`), **8** Terminal (shells, as many as you like, listed on the
+right), **9** Agents.
+
+Files, Search, Terminal and Agents work on the whole workspace folder: its repositories
+(with their branch) and the files beside them, like launch scripts or local settings,
+which you can open and edit too. Dependency and cache folders (`node_modules`,
+`target`, …) are left out. The switch on the Files border (or `w`) narrows it to the
+active repository.
 
 The Editor shows a file opened from Source Control or the Graph with its changes inline
 (green and red); a file opened from Files or Search plainly, like any editor. Each way
@@ -63,13 +91,13 @@ The status bar shows only the modes; `F1` lists every key.
 
 | | |
 |---|---|
-| Anywhere | `Alt+1`–`8` go to a view (plain `1`–`8` in lists) · `Alt+hjkl` move focus · `m` / right-click menu · `F1` help · `q` quit |
-| Modes | `Ctrl+p` views: `1`–`8` show/hide, `HJKL` move, `x` close, `s` side bar, `z` zoom, `r` reset · `Ctrl+n` resize |
+| Anywhere | `Alt+1`–`9` go to a view (plain `1`–`9` in lists) · `Alt+hjkl` move focus · `m` / right-click menu · `F1` help · `q` quit |
+| Modes | `Ctrl+p` views: `1`–`9` show/hide, `HJKL` move, `x` close, `s` side bar, `z` zoom, `r` reset · `Ctrl+n` resize |
 | Repositories | `[` `]` previous/next · `f` fetch · `p` pull · `P` push · `S` sync |
 | Source Control | `Space` stage/unstage · `r` reviewed · `d` discard · `i` message · `Ctrl+Enter` commit |
 | File view | `Ctrl+PgUp`/`Ctrl+PgDn` previous/next tab · `Ctrl+W` close tab · `Ctrl+S` save · `Alt+V` reviewed & next · `Alt+N`/`Alt+P` next/previous change · `Alt+S`/`Alt+R`/`Alt+U` stage/revert/unstage · `Alt+C` fold · `Alt+X` patch |
 | Search | type to search · `Alt+C` case · `Alt+W` word · `Alt+R` regex · `Tab` files to include |
-| Terminal | everything goes to the shell except `Alt+1`–`8` and `Alt+hjkl` |
+| Terminal, Agents | everything goes to the program except `Alt+1`–`9` and `Alt+hjkl` · `Ctrl+click` opens a file:line · Terminal: `Alt+N` new shell, `Alt+W` close, `Alt+,`/`Alt+.` switch |
 
 ## Themes and config
 
@@ -100,6 +128,9 @@ cargo build --release                         # full (default)
 cargo build --release --no-default-features   # lite
 scripts/demo-workspace.sh /tmp/demo           # a workspace to try it on
 ```
+
+Claude Code, Codex, Antigravity and OpenCode are trademarks of their owners; revisor is
+not affiliated with them.
 
 revisor calls the `git` CLI, so hooks, credential helpers, signing and the rest of your
 git config behave exactly as in your shell.

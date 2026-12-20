@@ -1,7 +1,7 @@
 //! Dockable layout: a tree of splits whose leaves are groups of tabbed views.
 //!
 //! Every view (Repositories, Source Control, Graph, Changes, Output, Explorer,
-//! Search, Terminal) lives in at most one group. Views can be dragged by their
+//! Search, Terminal, Agents) lives in at most one group. Views can be dragged by their
 //! tab onto another group (stacked as a tab) or onto a group's edge (split), or
 //! closed; a closed view remembers its group to come back there.
 
@@ -17,12 +17,13 @@ pub enum View {
     Explorer,
     Search,
     Terminal,
+    Agents,
 }
 
-pub const VIEWS: [View; 8] = [View::Repos, View::Scm, View::Graph, View::Changes, View::Output, View::Explorer, View::Search, View::Terminal];
+pub const VIEWS: [View; 9] = [View::Repos, View::Scm, View::Graph, View::Changes, View::Output, View::Explorer, View::Search, View::Terminal, View::Agents];
 
 impl View {
-    /// Number shown in tabs and pressed to jump there (1-8).
+    /// Number shown in tabs and pressed to jump there (1-9).
     pub fn number(self) -> u8 {
         VIEWS.iter().position(|v| *v == self).unwrap_or(0) as u8 + 1
     }
@@ -41,6 +42,7 @@ impl View {
             View::Explorer => "EXPLORER",
             View::Search => "SEARCH",
             View::Terminal => "TERMINAL",
+            View::Agents => "AGENTS",
         }
     }
 
@@ -55,6 +57,7 @@ impl View {
             View::Explorer => "Files",
             View::Search => "Search",
             View::Terminal => "Term",
+            View::Agents => "Agents",
         }
     }
 
@@ -68,6 +71,7 @@ impl View {
             View::Explorer => "explorer",
             View::Search => "search",
             View::Terminal => "terminal",
+            View::Agents => "agents",
         }
     }
 
@@ -172,15 +176,16 @@ impl Default for Dock {
 
 impl Dock {
     /// The classic layout: repositories over source control on the left, the
-    /// graph over changes and output on the right.
+    /// graph over changes and output in the middle, the coding agent on the right.
     pub fn standard() -> Dock {
         let g = |id, tabs: &[View]| Node::Group(Group { id, tabs: tabs.to_vec(), active: 0 });
         let root = Node::Split {
             id: 100,
             dir: Dir::Row,
             kids: vec![
-                (0.28, Node::Split { id: 101, dir: Dir::Col, kids: vec![(0.30, g(1, &[View::Repos])), (0.70, g(2, &[View::Scm, View::Explorer, View::Search]))] }),
-                (0.72, Node::Split { id: 102, dir: Dir::Col, kids: vec![(0.62, g(3, &[View::Graph])), (0.38, g(4, &[View::Changes, View::Output, View::Terminal]))] }),
+                (0.24, Node::Split { id: 101, dir: Dir::Col, kids: vec![(0.30, g(1, &[View::Repos])), (0.70, g(2, &[View::Scm, View::Explorer, View::Search]))] }),
+                (0.48, Node::Split { id: 102, dir: Dir::Col, kids: vec![(0.62, g(3, &[View::Graph])), (0.38, g(4, &[View::Changes, View::Output, View::Terminal]))] }),
+                (0.28, g(5, &[View::Agents])),
             ],
         };
         Dock { root, next_id: 200, home: vec![], stash: None }
@@ -478,6 +483,7 @@ fn default_home(v: View) -> Option<View> {
         View::Scm => View::Explorer,
         View::Graph | View::Output => View::Changes,
         View::Changes | View::Terminal => View::Output,
+        View::Agents => View::Graph,
     })
 }
 
@@ -666,20 +672,21 @@ mod tests {
     }
 
     #[test]
-    fn standard_layout_places_four_groups() {
+    fn standard_layout_places_five_groups() {
         let d = Dock::standard();
         let p = d.place(area());
-        assert_eq!(p.groups.len(), 4);
-        assert_eq!(d.shown_views(), vec![View::Repos, View::Scm, View::Graph, View::Changes]);
+        assert_eq!(p.groups.len(), 5);
+        assert_eq!(d.shown_views(), vec![View::Repos, View::Scm, View::Graph, View::Changes, View::Agents]);
         // Groups tile the area.
         let cells: u32 = p.groups.iter().map(|(_, r)| r.area()).sum();
         assert_eq!(cells, area().area());
-        assert_eq!(p.borders.len(), 3);
+        assert_eq!(p.borders.len(), 4);
     }
 
     #[test]
     fn close_and_reopen_where_it_was() {
         let mut d = Dock::standard();
+        assert!(d.close(View::Agents));
         assert!(d.close(View::Graph));
         assert!(!d.has(View::Graph));
         // The right column is now just the changes group.
@@ -711,7 +718,8 @@ mod tests {
         // Graph onto the changes group: a tab.
         d.move_to(View::Graph, Drop::Tab(changes));
         assert_eq!(d.group_of(View::Graph).unwrap().id, changes);
-        assert_eq!(d.groups().len(), 3);
+        // Its old group is gone (Agents has a column of its own).
+        assert_eq!(d.groups().len(), 4);
         // Changes to the right of the group it was in: a new column.
         d.move_to(View::Changes, Drop::Side(changes, Side::Right));
         let p = d.place(area());
@@ -731,10 +739,10 @@ mod tests {
         let mut d = Dock::standard();
         assert!(d.toggle_side());
         assert!(!d.has(View::Repos) && !d.has(View::Scm));
-        assert_eq!(d.place(area()).groups.len(), 2);
+        assert_eq!(d.place(area()).groups.len(), 3);
         assert!(d.toggle_side());
         assert!(d.shown(View::Repos) && d.shown(View::Scm));
-        assert_eq!(d.place(area()).groups.len(), 4);
+        assert_eq!(d.place(area()).groups.len(), 5);
     }
 
     #[test]

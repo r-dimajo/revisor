@@ -38,10 +38,18 @@ pub fn shell_name() -> String {
     p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or(s)
 }
 
+/// A program to run in the terminal instead of the user's shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    pub path: String,
+    pub args: Vec<String>,
+}
+
 impl Terminal {
-    /// Start the user's shell in `dir`, `rows` x `cols`. `notify` receives its output.
-    pub fn spawn(dir: &Path, rows: u16, cols: u16, notify: impl Fn(Chunk) + Send + 'static) -> Result<Terminal, String> {
-        let (pty, mut reader) = pty::Pty::spawn(dir, rows.max(1), cols.max(1))?;
+    /// Start `program` (the user's shell when None) in `dir`, `rows` x `cols`.
+    /// `notify` receives its output.
+    pub fn spawn(dir: &Path, rows: u16, cols: u16, program: Option<&Program>, notify: impl Fn(Chunk) + Send + 'static) -> Result<Terminal, String> {
+        let (pty, mut reader) = pty::Pty::spawn(dir, rows.max(1), cols.max(1), program)?;
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 16 * 1024];
             loop {
@@ -141,8 +149,8 @@ mod pty {
     }
 
     impl Pty {
-        /// Start the shell; returns the pty and a reader for its output.
-        pub fn spawn(dir: &Path, rows: u16, cols: u16) -> Result<(Pty, File), String> {
+        /// Start the program (or the shell); returns the pty and a reader for its output.
+        pub fn spawn(dir: &Path, rows: u16, cols: u16, program: Option<&super::Program>) -> Result<(Pty, File), String> {
             let (mut master, mut slave) = (0, 0);
             let mut ws = winsize(rows, cols);
             // SAFETY: openpty writes two fds; the null pointers mean "no name, default termios".
@@ -151,11 +159,21 @@ mod pty {
             if rc != 0 {
                 return Err(format!("could not open a pseudo-terminal: {}", std::io::Error::last_os_error()));
             }
+            // Not inherited by later children: a program that kept another
+            // session's master open would never see that session hang up, and
+            // would outlive revisor.
+            for fd in [master, slave] {
+                // SAFETY: fd is open; F_SETFD only changes its flags.
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
             // SAFETY: openpty succeeded, so both fds are open and owned by us.
             let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-            let shell = user_shell();
+            let shell = program.map(|p| p.path.clone()).unwrap_or_else(user_shell);
             let io = |fd: &OwnedFd| fd.try_clone().map(Stdio::from).map_err(|e| e.to_string());
             let mut cmd = Command::new(&shell);
+            if let Some(p) = program {
+                cmd.args(&p.args);
+            }
             cmd.current_dir(dir).stdin(io(&slave)?).stdout(io(&slave)?).stderr(io(&slave)?).env("TERM", "xterm-256color").env_remove("REVISOR_NO_UPDATE_CHECK");
             // SAFETY: only async-signal-safe calls between fork and exec.
             unsafe {
@@ -273,8 +291,8 @@ mod pty {
     }
 
     impl Pty {
-        /// Start the shell; returns the pty and a reader for its output.
-        pub fn spawn(dir: &Path, rows: u16, cols: u16) -> Result<(Pty, File), String> {
+        /// Start the program (or the shell); returns the pty and a reader for its output.
+        pub fn spawn(dir: &Path, rows: u16, cols: u16, program: Option<&super::Program>) -> Result<(Pty, File), String> {
             let (in_read, in_write) = pipe()?;
             let (out_read, out_write) = pipe()?;
             let mut hpc: HPCON = 0;
@@ -288,8 +306,11 @@ mod pty {
             drop(out_write);
             let console = Console(hpc);
 
-            let shell = user_shell();
-            let process = match start(&shell, dir, hpc) {
+            let line = match program {
+                Some(p) => std::iter::once(&p.path).chain(&p.args).map(|a| quote_arg(a)).collect::<Vec<_>>().join(" "),
+                None => shell_line(&user_shell()),
+            };
+            let process = match start(&line, dir, hpc) {
                 Ok(p) => p,
                 Err(e) => {
                     // SAFETY: hpc is open and nobody else holds it.
@@ -340,8 +361,44 @@ mod pty {
     // SAFETY: a process handle may be waited on from any thread.
     unsafe impl Send for SendHandle {}
 
-    /// CreateProcess `shell` in `dir`, attached to the pseudo console `hpc`.
-    fn start(shell: &str, dir: &Path, hpc: HPCON) -> Result<OwnedHandle, String> {
+    /// Quote one argument for CreateProcess (the MSVC runtime's parsing rules).
+    pub(super) fn quote_arg(a: &str) -> String {
+        if !a.is_empty() && !a.contains([' ', '\t', '"']) {
+            return a.to_string();
+        }
+        let mut out = String::from("\"");
+        let mut slashes = 0;
+        for c in a.chars() {
+            match c {
+                '\\' => slashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                    out.push('"');
+                    slashes = 0;
+                    continue;
+                }
+                _ => {}
+            }
+            if c != '\\' {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                slashes = 0;
+                out.push(c);
+            }
+        }
+        out.extend(std::iter::repeat_n('\\', slashes * 2));
+        out.push('"');
+        out
+    }
+
+    /// Command line for the user's shell (PowerShell without its banner).
+    fn shell_line(shell: &str) -> String {
+        let quoted = if shell.starts_with('"') { shell.to_string() } else { format!("\"{shell}\"") };
+        let stem = Path::new(shell).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if matches!(stem.as_str(), "pwsh" | "powershell") { format!("{quoted} -NoLogo") } else { quoted }
+    }
+
+    /// CreateProcess the command `line` in `dir`, attached to the pseudo console `hpc`.
+    fn start(line: &str, dir: &Path, hpc: HPCON) -> Result<OwnedHandle, String> {
         let mut size = 0usize;
         // SAFETY: the first call only reports the size of the attribute list.
         unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
@@ -375,10 +432,7 @@ mod pty {
         si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
         si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
         si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
-        let quoted = if shell.starts_with('"') { shell.to_string() } else { format!("\"{shell}\"") };
-        let stem = Path::new(shell).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let line = if matches!(stem.as_str(), "pwsh" | "powershell") { format!("{quoted} -NoLogo") } else { quoted };
-        let mut line = wide(std::ffi::OsStr::new(&line));
+        let mut cmdline = wide(std::ffi::OsStr::new(line));
         let dir = wide(dir.as_os_str());
         // SAFETY: PROCESS_INFORMATION is plain data filled by CreateProcessW.
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -386,7 +440,7 @@ mod pty {
         let ok = unsafe {
             CreateProcessW(
                 std::ptr::null(),
-                line.as_mut_ptr(),
+                cmdline.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
@@ -398,7 +452,7 @@ mod pty {
             )
         };
         if ok == 0 {
-            return Err(last_err(&format!("could not start {shell}")));
+            return Err(last_err(&format!("could not start {line}")));
         }
         // SAFETY: CreateProcessW returned two open handles that we own.
         unsafe { CloseHandle(pi.hThread) };
@@ -507,7 +561,7 @@ mod tests {
     fn shell_runs_in_a_pty() {
         let (tx, rx) = std::sync::mpsc::channel();
         let dir = std::env::temp_dir();
-        let mut t = Terminal::spawn(&dir, 10, 40, move |c| {
+        let mut t = Terminal::spawn(&dir, 10, 40, None, move |c| {
             let _ = tx.send(c);
         })
         .unwrap();
@@ -539,7 +593,7 @@ mod tests {
         let dir = std::env::var("REVISOR_SMOKE_DIR").expect("REVISOR_SMOKE_DIR");
         let keys = std::env::var("REVISOR_SMOKE_KEYS").unwrap_or_default();
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut t = Terminal::spawn(Path::new(&dir), 32, 120, move |c| {
+        let mut t = Terminal::spawn(Path::new(&dir), 32, 120, None, move |c| {
             let _ = tx.send(c);
         })
         .unwrap();

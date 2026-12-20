@@ -1,8 +1,9 @@
-//! State of the EXPLORER (files of the active repository) and SEARCH (text
-//! across repositories) views. Listing and searching run `git` on a thread.
+//! State of the EXPLORER (every file of the workspace folder: its repositories
+//! and what lies beside them) and SEARCH (text across the workspace) views.
+//! Listing and searching run on a thread.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::widgets::TextEdit;
 use crate::tree::{self, FRow};
@@ -11,20 +12,142 @@ use crate::tree::{self, FRow};
 // Explorer
 // ---------------------------------------------------------------------------
 
+/// The "repository" of files outside every repository of the workspace.
+pub const WORKSPACE: u64 = u64::MAX;
+
+/// Folders never listed outside repositories: tools' caches and dependencies.
+const SKIP_DIRS: [&str; 12] = [".git", "node_modules", "target", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".gradle", ".cache", ".DS_Store"];
+/// At most this many files outside repositories are listed.
+const MAX_LOOSE: usize = 20_000;
+
+/// Where a repository sits in the workspace tree: its folder relative to the
+/// workspace ("" when it is the workspace), or its name when it lies outside.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub prefix: String,
+    pub repo: u64,
+}
+
+/// The workspace tree: workspace-relative paths, and the repositories in it.
+pub type Listing = (Vec<String>, Vec<Mount>);
+
 #[derive(Default)]
 pub struct Explorer {
-    /// Repository the list belongs to.
-    pub repo: Option<u64>,
-    /// Hash of the status the list was made with (a change reloads it).
+    /// Hash of what the list was made with (a change reloads it).
     pub stamp: u64,
     pub loading: bool,
+    /// Workspace-relative paths ('/' separated).
     pub files: Vec<String>,
+    pub mounts: Vec<Mount>,
+    /// Only the active repository, instead of the whole workspace folder.
+    pub repo_mode: bool,
     pub rows: Vec<FRow>,
     /// Folders shown open (all others are closed, like VSCode).
     pub open: HashSet<String>,
     pub sel: usize,
     pub scroll: usize,
     pub error: Option<String>,
+}
+
+/// Where each repository goes in the tree of the workspace folder `root`.
+pub fn mounts(root: &Path, repos: &[(u64, PathBuf, String)]) -> Vec<Mount> {
+    let mut out: Vec<Mount> = vec![];
+    for (id, path, name) in repos {
+        let prefix = match path.strip_prefix(root) {
+            Ok(rel) => rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"),
+            Err(_) => {
+                // Outside the workspace folder: at the top, by name.
+                let mut p = name.clone();
+                let mut k = 2;
+                while out.iter().any(|m| m.prefix == p) {
+                    p = format!("{name} ({k})");
+                    k += 1;
+                }
+                p
+            }
+        };
+        out.push(Mount { prefix, repo: *id });
+    }
+    out
+}
+
+/// The whole workspace: the files of every repository (under its mount), and
+/// the files beside them on disk, without tools' caches.
+pub fn list_workspace(root: &Path, repos: &[(u64, PathBuf, String)]) -> Result<Listing, String> {
+    let mounts = mounts(root, repos);
+    let mut files = vec![];
+    let mut err = None;
+    for ((_, path, name), m) in repos.iter().zip(&mounts) {
+        // Deeper repositories (nested, submodules) list their own files.
+        let inner: Vec<&str> = mounts.iter().filter(|o| o.prefix.len() > m.prefix.len() && under(&o.prefix, &m.prefix)).map(|o| o.prefix.as_str()).collect();
+        match list_files(path) {
+            Ok(list) => {
+                for f in list {
+                    if f.ends_with('/') {
+                        continue;
+                    }
+                    let w = if m.prefix.is_empty() { f } else { format!("{}/{f}", m.prefix) };
+                    if !inner.iter().any(|i| under(&w, i)) {
+                        files.push(w);
+                    }
+                }
+            }
+            Err(e) => err = err.or(Some(format!("{name}: {e}"))),
+        }
+    }
+    // A workspace folder inside a repository has nothing more to show.
+    if !repos.iter().any(|(_, p, _)| root.starts_with(p)) {
+        files.extend(loose_files(root, &mounts));
+    }
+    if let (true, Some(e)) = (files.is_empty(), err) {
+        return Err(e);
+    }
+    files.sort();
+    files.dedup();
+    Ok((files, mounts))
+}
+
+/// `path` is `dir` or inside it.
+pub fn under(path: &str, dir: &str) -> bool {
+    dir.is_empty() || path == dir || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
+}
+
+/// The files of the workspace folder outside its repositories.
+pub fn loose_files(root: &Path, mounts: &[Mount]) -> Vec<String> {
+    let skip: HashSet<&str> = mounts.iter().map(|m| m.prefix.as_str()).collect();
+    let (mut out, mut n) = (vec![], 0);
+    walk_loose(root, "", &skip, &mut out, &mut n, 0);
+    out
+}
+
+fn walk_loose(dir: &Path, rel: &str, skip: &HashSet<&str>, out: &mut Vec<String>, n: &mut usize, depth: u8) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        if *n >= MAX_LOOSE {
+            return;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        if skip.contains(path.as_str()) {
+            continue;
+        }
+        let Ok(ft) = e.file_type() else { continue };
+        // Links are followed to files only: no loops.
+        let is_dir = ft.is_dir();
+        let is_file = ft.is_file() || (ft.is_symlink() && e.path().is_file());
+        if is_dir {
+            // Bare repositories: git's own files.
+            let bare = e.path().join("HEAD").is_file() && e.path().join("objects").is_dir() && e.path().join("refs").is_dir();
+            if depth < 16 && !SKIP_DIRS.contains(&name.as_str()) && !bare {
+                walk_loose(&e.path(), &path, skip, out, n, depth + 1);
+            }
+        } else if is_file {
+            out.push(path);
+            *n += 1;
+        }
+    }
 }
 
 /// Tracked and untracked files (ignored ones left out), sorted.
@@ -43,9 +166,10 @@ pub fn list_files(root: &Path) -> Result<Vec<String>, String> {
 }
 
 impl Explorer {
-    pub fn set_files(&mut self, files: Vec<String>) {
+    pub fn set_files(&mut self, (files, mounts): Listing) {
         let keep = self.selected_path();
         self.files = files;
+        self.mounts = mounts;
         self.rebuild();
         if let Some(p) = keep {
             self.select_path(&p);
@@ -65,7 +189,8 @@ impl Explorer {
         }
         let collapsed: HashSet<String> = dirs.into_iter().filter(|d| !self.open.contains(d)).collect();
         let paths: Vec<&str> = self.files.iter().map(|s| s.as_str()).collect();
-        self.rows = tree::build(&paths, true, &collapsed);
+        let stops: HashSet<String> = self.mounts.iter().map(|m| m.prefix.clone()).collect();
+        self.rows = tree::build_with(&paths, true, &collapsed, &stops);
         self.sel = self.sel.min(self.rows.len().saturating_sub(1));
     }
 
@@ -107,6 +232,40 @@ impl Explorer {
         }
         self.rebuild();
         self.select_path(path);
+    }
+
+    /// Switch between the whole workspace and the active repository (remembered).
+    pub fn toggle_mode(&mut self) {
+        self.repo_mode = !self.repo_mode;
+        crate::theme::config_set("files_view", toml::Value::String(if self.repo_mode { "repo" } else { "workspace" }.into()));
+        self.files.clear();
+        self.rows.clear();
+        self.open.clear();
+        (self.sel, self.scroll, self.stamp) = (0, 0, 0);
+    }
+
+    /// The repository holding workspace path `path`, and the path inside it
+    /// (`WORKSPACE` and the path itself when no repository holds it).
+    pub fn locate(&self, path: &str) -> (u64, String) {
+        let m = self.mounts.iter().filter(|m| under(path, &m.prefix)).max_by_key(|m| m.prefix.len());
+        match m {
+            Some(m) if m.prefix.is_empty() => (m.repo, path.to_string()),
+            Some(m) => (m.repo, path[m.prefix.len()..].trim_start_matches('/').to_string()),
+            None => (WORKSPACE, path.to_string()),
+        }
+    }
+
+    /// The workspace path of `path` in repository `repo`.
+    pub fn workspace_path(&self, repo: u64, path: &str) -> String {
+        match self.mounts.iter().find(|m| m.repo == repo) {
+            Some(m) if !m.prefix.is_empty() => format!("{}/{path}", m.prefix),
+            _ => path.to_string(),
+        }
+    }
+
+    /// The repository whose folder row is `path`.
+    pub fn mount_at(&self, path: &str) -> Option<u64> {
+        self.mounts.iter().find(|m| m.prefix == path).map(|m| m.repo)
     }
 
     /// The folder row that holds row `i`.
@@ -379,6 +538,91 @@ pub fn grep(root: &Path, repo: u64, repo_name: &str, q: &Query, limit: usize) ->
     Ok(parse_grep(&out.stdout, repo, repo_name, limit))
 }
 
+/// `path` matches the "files to include" field (globs, `!` excludes), as the
+/// pathspecs given to `git grep` do.
+fn included(include: &str, path: &str) -> bool {
+    let mut any_pos = false;
+    let mut pos = false;
+    for g in include.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (neg, g) = match g.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, g),
+        };
+        let g = g.trim_start_matches("./");
+        let pat = if g.contains('/') { g.to_string() } else { format!("**/{g}") };
+        let m = glob(pat.as_bytes(), path.as_bytes());
+        if neg && m {
+            return false;
+        }
+        if !neg {
+            any_pos = true;
+            pos |= m;
+        }
+    }
+    !any_pos || pos
+}
+
+/// Glob match: `*` and `?` within a name, `**` across folders.
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    if p.is_empty() {
+        return s.is_empty();
+    }
+    if p.starts_with(b"**/") {
+        return glob(&p[3..], s) || s.iter().enumerate().any(|(i, c)| *c == b'/' && glob(p, &s[i + 1..]));
+    }
+    if p.starts_with(b"**") {
+        return (0..=s.len()).any(|i| glob(&p[2..], &s[i..]));
+    }
+    match p[0] {
+        b'*' => {
+            let stop = s.iter().position(|c| *c == b'/').unwrap_or(s.len());
+            (0..=stop).any(|i| glob(&p[1..], &s[i..]))
+        }
+        b'?' => !s.is_empty() && s[0] != b'/' && glob(&p[1..], &s[1..]),
+        c => !s.is_empty() && s[0] == c && glob(&p[1..], &s[1..]),
+    }
+}
+
+/// Search the files of the workspace folder outside its repositories
+/// (`git grep --no-index`, the same files the Files view lists).
+pub fn grep_loose(root: &Path, files: &[String], name: &str, q: &Query, limit: usize) -> Result<(Vec<FileHits>, bool), String> {
+    let files: Vec<&String> = files.iter().filter(|f| included(&q.include, f)).collect();
+    let mut all: Vec<FileHits> = vec![];
+    let mut left = limit;
+    for chunk in files.chunks(400) {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(root);
+        for k in ["filename", "linenumber", "separator", "column", "function", "selected", "context"] {
+            cmd.arg("-c").arg(format!("color.grep.{k}="));
+        }
+        cmd.args(["grep", "--no-index", "--color=always", "-n", "-I", "-z"]);
+        if !q.case {
+            cmd.arg("-i");
+        }
+        if q.word {
+            cmd.arg("-w");
+        }
+        cmd.arg(if q.regex { "-E" } else { "-F" });
+        cmd.arg("-e").arg(&q.text);
+        cmd.arg("--");
+        // Literal paths: no pathspec magic in file names.
+        cmd.env("GIT_LITERAL_PATHSPECS", "1");
+        cmd.args(chunk.iter().map(|f| f.as_str()));
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        if !out.status.success() && out.status.code() != Some(1) {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() { "git grep failed".into() } else { err });
+        }
+        let (f, cut) = parse_grep(&out.stdout, WORKSPACE, name, left);
+        left -= f.iter().map(|f| f.matches.len()).sum::<usize>().min(left);
+        all.extend(f);
+        if cut || left == 0 {
+            return Ok((all, true));
+        }
+    }
+    Ok((all, false))
+}
+
 pub fn parse_grep(out: &[u8], repo: u64, repo_name: &str, limit: usize) -> (Vec<FileHits>, bool) {
     let mut files: Vec<FileHits> = vec![];
     let mut index: HashMap<String, usize> = HashMap::new();
@@ -439,6 +683,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn include_match_loose_files() {
+        assert!(included("", "a/b.rs"));
+        assert!(included("*.rs", "a/b.rs"));
+        assert!(included("*.rs", "b.rs"));
+        assert!(!included("*.rs", "a/b.ts"));
+        assert!(included("src/**", "src/x/y.ts"));
+        assert!(!included("src/**", "lib/src.ts"));
+        assert!(!included("*.rs, !gen/**", "gen/a.rs"));
+        assert!(included("!*.lock", "Cargo.toml"));
+        assert!(!included("!*.lock", "x/Cargo.lock"));
+    }
+
+    #[test]
     fn grep_output() {
         let out = b"src/a.rs\x001\x00\x1b[1;31muse\x1b[m x::{\x1b[1;31mUse\x1b[mr};\nREADME.md\x0012\x00no \x1b[1;31muse\x1b[m\nsrc/a.rs\x009\x00\x1b[1;31muse\x1b[m\n";
         let (f, cut) = parse_grep(out, 1, "api", 100);
@@ -482,12 +739,33 @@ mod tests {
     #[test]
     fn explorer_tree() {
         let mut e = Explorer::default();
-        e.set_files(vec!["README.md".into(), "src/main.rs".into(), "src/ui/a.rs".into()]);
+        e.set_files((vec!["README.md".into(), "src/main.rs".into(), "src/ui/a.rs".into()], vec![]));
         assert_eq!(e.rows.len(), 2);
         assert!(e.toggle(0));
         assert_eq!(e.rows.len(), 4);
         e.reveal("src/ui/a.rs");
         assert_eq!(e.selected_path().as_deref(), Some("src/ui/a.rs"));
         assert_eq!(e.parent(e.sel), Some(1));
+    }
+
+    #[test]
+    fn workspace_tree_and_locate() {
+        let root = Path::new("/ws");
+        let repos = vec![(1, PathBuf::from("/ws/services/api"), "api".to_string()), (2, PathBuf::from("/elsewhere/web"), "web".to_string()), (3, PathBuf::from("/ws/services/api/vendor/lib"), "lib".to_string())];
+        let m = mounts(root, &repos);
+        assert_eq!(m.iter().map(|m| m.prefix.as_str()).collect::<Vec<_>>(), vec!["services/api", "web", "services/api/vendor/lib"]);
+        let mut e = Explorer::default();
+        e.set_files((vec!["run.sh".into(), "services/api/src/main.rs".into(), "services/api/vendor/lib/x.c".into(), "web/index.html".into()], m));
+        assert_eq!(e.locate("run.sh"), (WORKSPACE, "run.sh".to_string()));
+        assert_eq!(e.locate("services/api/src/main.rs"), (1, "src/main.rs".to_string()));
+        // The deepest repository wins.
+        assert_eq!(e.locate("services/api/vendor/lib/x.c"), (3, "x.c".to_string()));
+        assert_eq!(e.locate("web/index.html"), (2, "index.html".to_string()));
+        assert_eq!(e.workspace_path(1, "src/main.rs"), "services/api/src/main.rs");
+        assert_eq!(e.workspace_path(WORKSPACE, "run.sh"), "run.sh");
+        // `services` holds only the api repository: its row stops at the repository.
+        assert!(e.rows.iter().any(|r| matches!(r, crate::tree::FRow::Dir { path, .. } if path == "services")));
+        assert_eq!(e.mount_at("services/api"), Some(1));
+        assert!(!under("services/apix", "services/api"));
     }
 }

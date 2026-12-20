@@ -340,7 +340,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
             Pane::Explorer => draw_explorer(app, buf, r, &th),
             Pane::Search => draw_search(app, buf, r, &th),
-            Pane::Terminal => draw_terminal(app, buf, r, &th),
+            Pane::Terminal | Pane::Agents => draw_sessions(app, buf, r, &th, v),
         };
         if app.focus == v {
             cursor = cursor.or(c);
@@ -685,8 +685,14 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
                 let avail = avail.saturating_sub(x0 - (rr.x + 3));
                 let end = put_file(buf, x0, yy, avail, &fe.path, !tree, name_style, th);
                 // Unsaved edits in the file view.
+                let mut end = end;
                 if g != Group::Staged && app.repo().is_some_and(|r| app.unsaved(r.id, &fe.path)) && end + 2 < x0 + avail {
                     put(buf, end + 1, yy, 1, "●", bold(th.yellow));
+                    end += 2;
+                }
+                // Changed by an agent of the AGENTS view since it started.
+                if app.repo().and_then(|r| app.agent_touched.get(&r.id)).is_some_and(|t| t.contains(&fe.path)) && end + 2 < x0 + avail {
+                    put(buf, end + 1, yy, 1, "✦", bold(th.purple));
                 }
             }
         }
@@ -1398,7 +1404,8 @@ fn draw_file_tabs(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
             let mut l = names[k].clone();
             if dup {
                 let dir = t.path.rsplit_once('/').map(|(d, _)| d.rsplit('/').next().unwrap_or(d)).unwrap_or("");
-                let repo = app.repos.iter().find(|r| r.id == t.repo).map(|r| r.name.as_str()).unwrap_or("");
+                let ws = app.workspace_name();
+                let repo = app.repos.iter().find(|r| r.id == t.repo).map(|r| r.name.as_str()).unwrap_or(ws.as_str());
                 let same_repo = app.ed_tabs.iter().zip(&names).filter(|(o, n)| **n == names[k] && o.repo == t.repo).count() > 1;
                 l = format!("{l} · {}", if same_repo && !dir.is_empty() { dir } else { repo });
             }
@@ -1475,7 +1482,8 @@ fn draw_editor(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
         crate::editor::Rev::Work => format!("vs {}", ed.base_rev.label()),
         _ => format!("{} vs {}", ed.src.label(), ed.base_rev.label()),
     };
-    let right = format!(" +{adds} −{dels}  Ln {}, Col {} ", ed.row + 1, disp_col(&ed.lines[ed.row], ed.col, ed.tabw) + 1);
+    let counts = if ed.repo == crate::explore::WORKSPACE { String::new() } else { format!(" +{adds} −{dels} ") };
+    let right = format!("{counts} Ln {}, Col {} ", ed.row + 1, disp_col(&ed.lines[ed.row], ed.col, ed.tabw) + 1);
     let toggles = [
         (format!("{} Fold", if ed.fold { "☑" } else { "☐" }), Hit::EditorFold),
         (format!("{} Inline", if ed.inline { "☑" } else { "☐" }), Hit::EditorInline),
@@ -1777,9 +1785,14 @@ fn follow(sel: usize, scroll: usize, h: usize, total: usize) -> usize {
 }
 
 fn draw_explorer(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option<(u16, u16)> {
-    let title = app.repo().map(|rp| format!("· {}", rp.name)).unwrap_or_default();
-    let count = if app.explorer.files.is_empty() { String::new() } else { format!("{}", app.explorer.files.len()) };
-    let inner = pane_box(app, buf, r, &title, &count, th);
+    let repo_mode = app.explorer.repo_mode;
+    let title = if repo_mode { app.repo().map(|rp| format!("· {}", rp.name)).unwrap_or_default() } else { format!("· {}", app.workspace_name()) };
+    // The switch shows the mode in use; clicking it (or w) changes it.
+    let switch = if repo_mode { "⎇ Repository" } else { "▤ Workspace" };
+    let inner = pane_box(app, buf, r, &title, "", th);
+    if !border_button(app, buf, r, switch, Hit::ExpMode, th) {
+        border_button(app, buf, r, if repo_mode { "⎇" } else { "▤" }, Hit::ExpMode, th);
+    }
     if inner.height == 0 || inner.width < 6 {
         return None;
     }
@@ -1796,16 +1809,22 @@ fn draw_explorer(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option
         put_trunc(buf, list.x + 1, list.y, list.width.saturating_sub(1), &msg, fg(if e.error.is_some() { th.red } else { th.faint }));
         return None;
     }
-    // Status letter per file, and the folders holding changes.
-    let st = app.repo().and_then(|rp| rp.status.clone());
+    // Status letter per file (workspace paths), and the folders holding changes.
     let mut codes: std::collections::HashMap<String, char> = Default::default();
     let mut changed_dirs: std::collections::HashSet<String> = Default::default();
-    if let Some(st) = &st {
-        for f in st.staged.iter().chain(&st.unstaged) {
-            codes.insert(f.path.clone(), f.code);
-        }
-        for f in &st.conflicts {
-            codes.insert(f.path.clone(), '!');
+    let mut branches: std::collections::HashMap<u64, String> = Default::default();
+    {
+        for rp in &app.repos {
+            let Some(st) = &rp.status else { continue };
+            if let Some(b) = &st.branch {
+                branches.insert(rp.id, b.clone());
+            }
+            for f in st.staged.iter().chain(&st.unstaged) {
+                codes.insert(e.workspace_path(rp.id, &f.path), f.code);
+            }
+            for f in &st.conflicts {
+                codes.insert(e.workspace_path(rp.id, &f.path), '!');
+            }
         }
         for p in codes.keys() {
             let mut end = 0;
@@ -1839,6 +1858,13 @@ fn draw_explorer(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option
                 let x = rr.x + 1 + depth * 2;
                 let open = e.open.contains(path);
                 let end = put_folder(buf, x, yy, rr.right().saturating_sub(x + 2), label, !open, th);
+                // A repository: its branch beside the name.
+                if let Some(b) = e.mount_at(path).and_then(|id| branches.get(&id)) {
+                    let room = rr.right().saturating_sub(end + 4);
+                    if room > 3 {
+                        put_trunc(buf, end + 1, yy, room, &format!("⎇ {b}"), fg(th.faint));
+                    }
+                }
                 if changed_dirs.contains(path) && end + 2 < rr.right() {
                     put(buf, rr.right() - 2, yy, 1, "●", fg(th.dim));
                 }
@@ -2060,15 +2086,178 @@ fn draw_search(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option<(
     cursor
 }
 
-fn draw_terminal(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option<(u16, u16)> {
-    let shell = crate::term::shell_name();
-    let inner = pane_box(app, buf, r, &format!("· {shell}"), "", th);
-    if inner.width < 2 || inner.height < 1 {
+/// A button on a pane's top border, left of its ×; returns false when it does not fit.
+fn border_button(app: &mut App, buf: &mut Buffer, r: Rect, label: &str, hit: Hit, th: &Theme) -> bool {
+    let w = label.width() as u16 + 2;
+    let end = r.right().saturating_sub(6);
+    if app.tabs_end + w + 4 >= end {
+        return false;
+    }
+    let br = Rect { x: end - w, y: r.y, width: w, height: 1 };
+    let st = if hovered(app, br) { Style::new().fg(th.fg).bg(th.hover).add_modifier(Modifier::BOLD) } else { fg(th.dim) };
+    put(buf, br.x, br.y, w, &format!(" {label} "), st);
+    app.hits.push((br, hit));
+    true
+}
+
+/// TERMINAL (shells, listed on the right when there are several) and AGENTS
+/// (the one agent of the workspace).
+fn draw_sessions(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, p: Pane) -> Option<(u16, u16)> {
+    let agents = p == Pane::Agents;
+    let configured = agents && app.configured_agent().is_some();
+    let suffix = match app.sessions(p).current() {
+        Some(s) if agents => format!("· {} · {}", s.title, crate::app::short_home(&s.dir)),
+        Some(s) => format!("· {}", s.title),
+        None => String::new(),
+    };
+    // Room for the border button.
+    let button = if agents { (configured || !app.agents.list.is_empty()).then_some("⇄ Change agent") } else { Some("+ New") };
+    let inner = pane_box(app, buf, r, &suffix, button.unwrap_or(""), th);
+    if let Some(label) = button {
+        border_button(app, buf, r, label, if agents { Hit::AgentChange } else { Hit::SessNew(p) }, th);
+    }
+    if inner.width < 4 || inner.height < 2 {
         return None;
     }
-    app.ensure_terminal(inner.height, inner.width);
-    let focused = app.focus == Pane::Terminal;
-    let t = app.term.as_ref()?;
+    if agents && app.agents.list.is_empty() {
+        app.ensure_session(p, inner.height, inner.width);
+        if app.agents.list.is_empty() {
+            draw_launcher(app, buf, inner, th);
+            return None;
+        }
+    }
+    // Several shells: their list on the right, VSCode style.
+    let mut area = inner;
+    if !agents && app.shells.list.len() > 1 {
+        let longest = app.shells.list.iter().map(|s| s.title.width()).max().unwrap_or(4) as u16;
+        let lw = (longest + 5).clamp(12, (inner.width / 3).max(12));
+        if inner.width > lw + 20 {
+            area.width = inner.width - lw - 1;
+            let list = Rect { x: area.right() + 1, width: lw, ..inner };
+            for y in inner.y..inner.bottom() {
+                put(buf, area.right(), y, 1, "│", fg(th.border));
+            }
+            draw_session_list(app, buf, list, th, p);
+        }
+    }
+    app.ensure_session(p, area.height, area.width);
+    app.hits.push((area, Hit::TermText(p, area.x, area.y)));
+    let focused = app.focus == p;
+    let s = app.sessions(p).current()?;
+    if let Some(e) = &s.error {
+        put(buf, area.x + 1, area.y, area.width.saturating_sub(2), e, fg(th.red));
+        let msg = " Enter tries again ";
+        put(buf, area.x, area.bottom() - 1, area.width, msg, Style::new().fg(th.on_accent).bg(th.accent));
+        return None;
+    }
+    let what = if agents { s.title.clone() } else { "The shell".into() };
+    draw_vt(s.term.as_ref()?, buf, area, th, focused, &what)
+}
+
+/// The shells, one per line: click to switch, × to close.
+fn draw_session_list(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, p: Pane) {
+    let focused = app.focus == p;
+    let cur = app.sessions(p).active;
+    let rows: Vec<(String, bool)> = app.sessions(p).list.iter().map(|s| (s.title.clone(), s.exited())).collect();
+    let scroll = cur.saturating_sub(r.height.saturating_sub(1) as usize);
+    for (k, (title, exited)) in rows.iter().enumerate().skip(scroll) {
+        let y = r.y + (k - scroll) as u16;
+        if y >= r.bottom() {
+            break;
+        }
+        let row = Rect { x: r.x, y, width: r.width, height: 1 };
+        let active = k == cur;
+        let hov = hovered(app, row);
+        if active {
+            bg(buf, row, if focused { th.sel_bg } else { th.sel_dim });
+        } else if hov {
+            bg(buf, row, th.hover);
+        }
+        let mut st = fg(if active { th.fg } else { th.dim });
+        if active {
+            st = st.add_modifier(Modifier::BOLD);
+        }
+        if *exited {
+            st = st.add_modifier(Modifier::ITALIC | Modifier::DIM);
+        }
+        put(buf, r.x + 1, y, r.width.saturating_sub(4), title, st);
+        app.hits.push((row, Hit::SessTab(p, k)));
+        let close = Rect { x: r.right().saturating_sub(2), y, width: 1, height: 1 };
+        if active || hov {
+            let cst = if hovered(app, close) { Style::new().fg(th.fg).bg(th.hover).add_modifier(Modifier::BOLD) } else { fg(th.dim) };
+            put(buf, close.x, y, 1, "×", cst);
+        }
+        app.hits.push((close, Hit::SessClose(p, k)));
+    }
+}
+
+/// AGENTS with no session yet: the agents that can be started.
+fn draw_launcher(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
+    let agents = crate::sessions::agents();
+    let sel = app.agents.launcher.min(agents.len().saturating_sub(1));
+    let focused = app.focus == Pane::Agents;
+    let mut y = r.y;
+    // A configured agent that is not installed (any more).
+    if let Some(a) = app.configured_agent() {
+        put(buf, r.x + 1, y, r.width.saturating_sub(2), &format!("{} is not installed: pick another agent, or install it.", a.name), fg(th.yellow));
+        y += 1;
+    }
+    put(buf, r.x + 1, y, r.width.saturating_sub(2), "Which coding agent do you use?", bold(th.fg));
+    y += 2;
+    let name_w = agents.iter().map(|a| a.name.width()).max().unwrap_or(0) as u16 + 3;
+    let cmd_of = |a: &crate::sessions::Agent| crate::sessions::split_command(&a.command).into_iter().next().unwrap_or_default();
+    let cmd_w = agents.iter().map(|a| cmd_of(a).width()).max().unwrap_or(0) as u16 + 3;
+    for (k, a) in agents.iter().enumerate() {
+        if y >= r.bottom() {
+            return;
+        }
+        let row = Rect { x: r.x, y, width: r.width, height: 1 };
+        let hov = hovered(app, row);
+        if k == sel && focused {
+            bg(buf, row, th.sel_bg);
+        } else if hov || k == sel {
+            bg(buf, row, th.hover);
+        }
+        app.hits.push((row, Hit::Launch(k)));
+        let cmd = cmd_of(a);
+        let found = crate::sessions::find_program(&cmd).is_some();
+        put(buf, r.x + 1, y, 2, if k == sel { "▸" } else { " " }, fg(th.accent));
+        put(buf, r.x + 3, y, name_w, &a.name, if found { bold(th.fg) } else { fg(th.dim) });
+        let mut x = r.x + 3 + name_w;
+        put(buf, x, y, r.right().saturating_sub(x), &cmd, fg(th.dim));
+        x += cmd_w;
+        let (mark, c) = if found { ("● installed", th.green) } else { ("not found", th.faint) };
+        put(buf, x, y, r.right().saturating_sub(x), mark, fg(c));
+        y += 1;
+    }
+    y += 1;
+    let note = "revisor remembers it and starts it here, in the workspace folder, every time; \
+                ⇄ Change agent (or right-click) switches. It is your own CLI, run as a terminal would run it. \
+                Ctrl+click a file:line in its output to open it; the files it changes get a ✦ in Source Control. \
+                Others: [[agents]] in config.toml.";
+    let w = r.width.saturating_sub(2) as usize;
+    let mut line = String::new();
+    for word in note.split_whitespace() {
+        if !line.is_empty() && line.width() + 1 + word.width() > w {
+            if y >= r.bottom() {
+                return;
+            }
+            put(buf, r.x + 1, y, w as u16, &line, fg(th.faint));
+            y += 1;
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() && y < r.bottom() {
+        put(buf, r.x + 1, y, w as u16, &line, fg(th.faint));
+    }
+}
+
+/// Draw a vt100 screen; returns the cursor when the view has the focus.
+fn draw_vt(t: &crate::term::Terminal, buf: &mut Buffer, inner: Rect, th: &Theme, focused: bool, what: &str) -> Option<(u16, u16)> {
     let scr = t.parser.screen();
     let conv = |c: vt100::Color, dflt: Color| match c {
         vt100::Color::Default => dflt,
@@ -2103,8 +2292,8 @@ fn draw_terminal(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option
         }
     }
     if t.exited {
-        let msg = " The shell exited · Enter starts a new one ";
-        put(buf, inner.x, inner.bottom() - 1, inner.width, msg, Style::new().fg(th.on_accent).bg(th.accent));
+        let msg = format!(" {what} exited · Enter starts it again · Alt+W closes ");
+        put(buf, inner.x, inner.bottom() - 1, inner.width, &msg, Style::new().fg(th.on_accent).bg(th.accent));
         return None;
     }
     if t.scrolled > 0 {
@@ -2121,6 +2310,7 @@ fn draw_terminal(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option
     }
     None
 }
+
 
 // ---------------------------------------------------------------------------
 // Status bar (zellij style)
@@ -2168,7 +2358,7 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let mut hints: Vec<(&str, &str, Option<B>)> = vec![];
     match (app.mode, app.editing) {
         (Mode::Pane, _) => hints.extend([
-            ("1-8", "Show/Hide", None),
+            ("1-9", "Show/Hide", None),
             ("HJKL", "Move view", None),
             ("x", "Close", Some(B::Close)),
             ("s", "Side bar", Some(B::SideBar)),
@@ -2425,7 +2615,7 @@ fn draw_dialog(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) -> Optio
 fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
     let sections: &[(&str, &[(&str, &str)])] = &[
         ("Global", &[
-            ("1-8  (Alt+1-8 anywhere)", "Jump: Repos Source Graph Editor Output Files Search Terminal"),
+            ("1-9  (Alt+1-9 anywhere)", "Jump: Repos Source Graph Editor Output Files Search Terminal Agents"),
             ("Tab / Shift+Tab", "Cycle pane focus"),
             ("Alt+h/j/k/l, Alt+arrows", "Move focus (zellij style)"),
             ("Ctrl+p", "Pane mode: show/hide/move views, side bar, zoom"),
@@ -2488,11 +2678,11 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
         ]),
         ("Editor (4), patch view", &[("e / Enter", "Edit the file at this line"), ("j/k  { }", "Scroll / previous, next hunk")]),
         ("Output", &[("drag / double-click", "Select lines / a command and its output (copies)"), ("y, Ctrl+c", "Copy the selection"), ("m", "Menu: copy last command, copy all, background, clear")]),
-        ("Files (6)", &[("Enter / Space", "Open the file (Enter focuses it) or a folder"), ("h / l", "Close / open folder"), (".  -", "Reveal the open file / close all folders"), ("/", "Search")]),
+        ("Files (6)", &[("w", "Whole workspace / active repository"), ("Enter / Space", "Open the file (Enter focuses it) or a folder"), ("h / l", "Close / open folder"), (".  -", "Reveal the open file / close all folders"), ("/", "Search")]),
         ("Search (7)", &[("type", "Search as you type in every repository"), ("Alt+C / W / R / A", "Match case / whole word / regex / all repos"), ("Tab", "Files to include (*.rs, src/**, !*.md)"), ("↓ Enter, n N", "Results, open / next, previous match"), ("v  -", "Tree or list / collapse or expand all")]),
         ("Editor tabs", &[("Ctrl+PgUp/PgDn, Alt+, Alt+.", "Previous / next file"), ("Ctrl+W, click ×", "Close the file"), ("italic tab", "Preview: the next file opened replaces it; edit it or double-click to keep it")]),
-        ("Terminal (8)", &[("keys go to the shell", "Alt+1-8 or Alt+hjkl leave it"), ("Shift+PgUp/PgDn, wheel", "Scroll back")]),
-        ("Pane (Ctrl+p)", &[("1-8  x", "Show / hide a view / close the focused one"), ("HJKL", "Move the focused view to that side"), ("s  z  r", "Side bar / zoom / reset layout"), ("hjkl", "Move focus")]),
+        ("Terminal (8) · Agents (9)", &[("keys go to the program", "Alt+1-9 or Alt+hjkl leave it"), ("Alt+N  Alt+W", "Terminal: new shell / close it"), ("Alt+,  Alt+.", "Terminal: previous / next shell"), ("Ctrl+click", "Open a file:line or URL from the output"), ("right-click Agents", "Restart / change the agent"), ("Shift+PgUp/PgDn, wheel", "Scroll back")]),
+        ("Pane (Ctrl+p)", &[("1-9  x", "Show / hide a view / close the focused one"), ("HJKL", "Move the focused view to that side"), ("s  z  r", "Side bar / zoom / reset layout"), ("hjkl", "Move focus")]),
         ("Resize (Ctrl+n)", &[("hjkl / arrows, + -", "Move borders, grow / shrink pane"), ("c  < >  0", "Graph column: pick, narrow / widen, reset")]),
         ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag a tab", "Move a view: onto tabs, a side, or a screen edge"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll")]),
     ];

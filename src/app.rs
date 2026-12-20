@@ -6,6 +6,7 @@ use crate::editor::{Doc, Editor, Rev};
 use crate::widgets::{Dialog, Field, Menu, MenuItem, TextEdit, item};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -159,10 +160,22 @@ pub enum HunkAct {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     Pane(Pane),
+    /// A session tab of the TERMINAL / AGENTS view, its close button, "+".
+    SessTab(Pane, usize),
+    SessClose(Pane, usize),
+    SessNew(Pane),
+    /// A line of the agent launcher.
+    Launch(usize),
+    /// "⇄ Change agent" on the AGENTS border.
+    AgentChange,
+    /// The screen of a terminal session (Ctrl+click opens links); its origin.
+    TermText(Pane, u16, u16),
     /// A file tab of the editor, and its close button.
     EdTab(usize),
     EdTabClose(usize),
     ExpRow(usize),
+    /// The Workspace / Repository switch on the FILES border.
+    ExpMode,
     SearchRow(usize),
     SearchField(crate::explore::SField),
     /// Search options: 0 case, 1 whole word, 2 regex, 3 all repositories.
@@ -265,8 +278,9 @@ pub enum After {
 
 pub enum Msg {
     /// Output of the TERMINAL view's shell (None: it exited).
-    Term(crate::term::Chunk),
-    Files { repo: u64, stamp: u64, result: Result<Vec<String>, String> },
+    /// Output of a terminal session (None: it exited).
+    Term { id: u64, chunk: crate::term::Chunk },
+    Files { stamp: u64, result: Result<crate::explore::Listing, String> },
     Grep { generation: u64, result: Result<(Vec<crate::explore::FileHits>, bool), String> },
     Status { repo: u64, result: Result<Status, String> },
     Log { repo: u64, generation: u64, result: Result<LogData, String> },
@@ -384,7 +398,7 @@ impl Repo {
 pub struct Areas {
     pub main: Rect,
     /// Group rectangle of each view on screen (empty when not shown), by `View::number() - 1`.
-    pub views: [Rect; 8],
+    pub views: [Rect; crate::dock::VIEWS.len()],
     pub repos: Rect,
     pub scm: Rect,
     pub graph: Rect,
@@ -490,8 +504,15 @@ pub struct App {
     pub root: PathBuf,
     last_click: Option<(Instant, u16, u16)>,
     tx: Sender<Msg>,
-    /// The shell of the TERMINAL view, started when the view first shows.
-    pub term: Option<crate::term::Terminal>,
+    /// Shells of the TERMINAL view (the first starts when the view first shows).
+    pub shells: crate::sessions::Sessions,
+    /// Coding agents of the AGENTS view.
+    pub agents: crate::sessions::Sessions,
+    next_session: u64,
+    /// Files changed since an agent of the AGENTS view started, per repository.
+    pub agent_touched: HashMap<u64, HashSet<String>>,
+    /// Modification time of files saved from revisor's editor: not the agent's doing.
+    user_saves: HashMap<(u64, String), std::time::SystemTime>,
     pub explorer: crate::explore::Explorer,
     pub search: crate::explore::Search,
     rx: Receiver<Msg>,
@@ -568,8 +589,15 @@ impl App {
             tab_drag: None,
             drop_target: None,
             tabs_end: 0,
-            term: None,
-            explorer: Default::default(),
+            shells: Default::default(),
+            agents: Default::default(),
+            next_session: 1,
+            agent_touched: HashMap::new(),
+            user_saves: HashMap::new(),
+            explorer: crate::explore::Explorer {
+                repo_mode: crate::theme::config_get("files_view").and_then(|v| v.as_str().map(|s| s == "repo")).unwrap_or(false),
+                ..Default::default()
+            },
             search: Default::default(),
             help_scroll: 0,
             maximized: None,
@@ -824,22 +852,27 @@ impl App {
 
     fn on_msg(&mut self, m: Msg) {
         match m {
-            Msg::Term(Some(bytes)) => {
-                if let Some(t) = self.term.as_mut() {
-                    t.feed(&bytes);
+            Msg::Term { id, chunk } => {
+                let s = match self.shells.by_id(id) {
+                    Some(s) => Some(s),
+                    None => self.agents.by_id(id),
+                };
+                if let Some(t) = s.and_then(|s| s.term.as_mut()) {
+                    match chunk {
+                        Some(bytes) => t.feed(&bytes),
+                        None => t.exited = true,
+                    }
                 }
             }
-            Msg::Files { repo, stamp, result } => {
+            Msg::Files { stamp, result } => {
                 self.explorer.loading = false;
-                if self.explorer.repo == Some(repo) {
-                    self.explorer.stamp = stamp;
-                    match result {
-                        Ok(f) => {
-                            self.explorer.error = None;
-                            self.explorer.set_files(f);
-                        }
-                        Err(e) => self.explorer.error = Some(e),
+                self.explorer.stamp = stamp;
+                match result {
+                    Ok(f) => {
+                        self.explorer.error = None;
+                        self.explorer.set_files(f);
                     }
+                    Err(e) => self.explorer.error = Some(e),
                 }
             }
             Msg::Grep { generation, result } => {
@@ -855,11 +888,6 @@ impl App {
                             self.search.set_results(vec![], false);
                         }
                     }
-                }
-            }
-            Msg::Term(None) => {
-                if let Some(t) = self.term.as_mut() {
-                    t.exited = true;
                 }
             }
             Msg::Status { repo, result } => {
@@ -888,6 +916,7 @@ impl App {
                             r.log_stale = true;
                         }
                         self.rebuild_graph(i);
+                        self.update_agent_touched(i);
                         if r_is_active(i, self.active) && self.repos[i].log_stale && !self.repos[i].log_pending {
                             self.request_log(i);
                         }
@@ -2334,8 +2363,8 @@ impl App {
                 return;
             }
         }
-        if self.focus == Pane::Terminal && self.menu.is_none() {
-            if let Some(t) = self.term.as_mut() {
+        if matches!(self.focus, Pane::Terminal | Pane::Agents) && self.menu.is_none() {
+            if let Some(t) = self.sessions_mut(self.focus).current_mut().and_then(|s| s.term.as_mut()) {
                 t.paste(s);
             }
             return;
@@ -2396,6 +2425,22 @@ impl App {
             }
             return;
         }
+        // Shells of the TERMINAL view: Alt+N new, Alt+W close, Alt+, / Alt+. switch.
+        if self.focus == Pane::Terminal && self.mode == Mode::Normal && self.menu.is_none() && self.dialog.is_none() {
+            let p = self.focus;
+            match k.code {
+                KeyCode::Char('n') if alt => return self.new_session(p),
+                KeyCode::Char('w') if alt => {
+                    let k = self.sessions(p).active;
+                    return self.close_session(p, k);
+                }
+                KeyCode::Char(',') if alt => return self.sessions_mut(p).cycle(-1),
+                KeyCode::Char('.') if alt => return self.sessions_mut(p).cycle(1),
+                KeyCode::PageUp if ctrl => return self.sessions_mut(p).cycle(-1),
+                KeyCode::PageDown if ctrl => return self.sessions_mut(p).cycle(1),
+                _ => {}
+            }
+        }
         // Editor tabs: Ctrl+PageUp / Ctrl+PageDown (Alt+, / Alt+. where the terminal eats those).
         match k.code {
             KeyCode::PageUp if ctrl => return self.cycle_tab(-1),
@@ -2407,19 +2452,19 @@ impl App {
         if self.editor_focused() && self.mode == Mode::Normal && !self.editor_global_key(&k) {
             return self.editor_key(k);
         }
-        // Typing in the search fields: only Alt+1-8 / Alt+hjkl leave.
+        // Typing in the search fields: only Alt+1-9 / Alt+hjkl leave.
         if self.focus == Pane::Search && self.search.field.is_some() && self.mode == Mode::Normal {
-            let escape = alt && matches!(k.code, KeyCode::Char('1'..='8' | 'h' | 'j' | 'k' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
+            let escape = alt && matches!(k.code, KeyCode::Char('1'..='9' | 'h' | 'j' | 'k' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
             if !escape && !(ctrl && k.code == KeyCode::Char('c')) {
                 return self.search_key(k);
             }
         }
-        // The terminal gets every key but Alt+1-8 and Alt+h/j/k/l / arrows,
-        // which move the focus out of it.
-        if self.focus == Pane::Terminal && self.mode == Mode::Normal {
-            let escape = alt && matches!(k.code, KeyCode::Char('1'..='8' | 'h' | 'j' | 'k' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
+        // Terminals get every key but Alt+1-9 and Alt+h/j/k/l / arrows,
+        // which move the focus out of them.
+        if matches!(self.focus, Pane::Terminal | Pane::Agents) && self.mode == Mode::Normal {
+            let escape = alt && matches!(k.code, KeyCode::Char('1'..='9' | 'h' | 'j' | 'k' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
             if !escape {
-                return self.terminal_key(k);
+                return self.session_key(self.focus, k);
             }
         }
         if ctrl && k.code == KeyCode::Char('c') {
@@ -2450,7 +2495,7 @@ impl App {
         // zellij-style global bindings (work even while typing)
         if alt {
             match k.code {
-                KeyCode::Char(c @ '1'..='8') => return self.goto_section(c as u8 - b'0'),
+                KeyCode::Char(c @ '1'..='9') => return self.goto_section(c as u8 - b'0'),
                 KeyCode::Char('h') | KeyCode::Left => return self.focus_dir('h'),
                 KeyCode::Char('l') | KeyCode::Right => return self.focus_dir('l'),
                 KeyCode::Char('j') | KeyCode::Down => return self.focus_dir('j'),
@@ -2503,7 +2548,7 @@ impl App {
         match k.code {
             KeyCode::Char('q') => self.quit(),
             KeyCode::Char('?') => self.open_help(),
-            KeyCode::Char(c @ '1'..='8') => self.goto_section(c as u8 - b'0'),
+            KeyCode::Char(c @ '1'..='9') => self.goto_section(c as u8 - b'0'),
             KeyCode::Char('m') | KeyCode::Char('.') | KeyCode::Menu => self.context_menu(),
             KeyCode::Char('v') if self.focus != Pane::Changes => self.toggle_tree_view(),
             KeyCode::Char('I') => self.icon_menu(self.areas.main.x + 2, self.areas.main.y + 1),
@@ -2556,7 +2601,7 @@ impl App {
                 Pane::Changes => self.diff_key(k),
                 Pane::Explorer => self.explorer_key(k),
                 Pane::Search => self.search_key(k),
-                Pane::Terminal => self.terminal_key(k),
+                p @ (Pane::Terminal | Pane::Agents) => self.session_key(p, k),
             },
         }
     }
@@ -3238,7 +3283,7 @@ impl App {
                 let r = self.areas.of(Pane::Output);
                 self.output_menu(r.x + 4, r.y + 2);
             }
-            Pane::Explorer | Pane::Search | Pane::Terminal => {}
+            Pane::Explorer | Pane::Search | Pane::Terminal | Pane::Agents => {}
             Pane::Changes if self.show_editor() => {
                 let (x, y) = (self.areas.editor_text.x + 2, self.areas.editor_text.y + 1);
                 self.editor_menu(x, y);
@@ -3408,7 +3453,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 let dbl = self.last_click.map(|(t, lx, ly)| t.elapsed() < Duration::from_millis(400) && lx == x && ly == y).unwrap_or(false);
                 self.last_click = Some((Instant::now(), x, y));
-                self.left_click(x, y, dbl);
+                self.left_click(x, y, dbl, m.modifiers.contains(KeyModifiers::CONTROL));
             }
             MouseEventKind::Down(MouseButton::Right) => self.right_click(x, y),
             MouseEventKind::Drag(MouseButton::Left) if self.editor_drag => self.editor_mouse(x, y, true, false),
@@ -3496,12 +3541,12 @@ impl App {
                 let h = self.areas.repos.height.saturating_sub(2) as usize;
                 self.repos_scroll = add(self.repos_scroll, (self.repos.len() + 1).saturating_sub(h));
             }
-            Some(p @ (Pane::Explorer | Pane::Search | Pane::Terminal)) => self.scroll_view(p, d),
+            Some(p @ (Pane::Explorer | Pane::Search | Pane::Terminal | Pane::Agents)) => self.scroll_view(p, d),
             None => {}
         }
     }
 
-    fn left_click(&mut self, x: u16, y: u16, dbl: bool) {
+    fn left_click(&mut self, x: u16, y: u16, dbl: bool, ctrl: bool) {
         let hit = self.hit_at(x, y);
         if self.menu.is_some() {
             match hit {
@@ -3590,6 +3635,10 @@ impl App {
                 self.explorer.sel = i;
                 self.explorer_open(dbl);
             }
+            Hit::ExpMode => {
+                self.set_focus(Pane::Explorer);
+                self.explorer.toggle_mode();
+            }
             Hit::SearchRow(i) => {
                 self.search.sel = i;
                 self.search.field = None;
@@ -3674,6 +3723,27 @@ impl App {
                 self.set_focus(Pane::Changes);
             }
             Hit::EdTabClose(k) => self.close_tab(k),
+            Hit::SessTab(p, k) => {
+                self.sessions_mut(p).active = k;
+                self.set_focus(p);
+            }
+            Hit::SessClose(p, k) => self.close_session(p, k),
+            Hit::SessNew(p) => {
+                self.set_focus(p);
+                self.new_session(p);
+            }
+            Hit::Launch(k) => {
+                self.set_focus(Pane::Agents);
+                self.agents.launcher = k;
+                self.choose_agent(k);
+            }
+            Hit::AgentChange => self.change_agent(),
+            Hit::TermText(p, ox, oy) => {
+                self.set_focus(p);
+                if ctrl {
+                    self.open_term_link(p, y - oy, x - ox);
+                }
+            }
             Hit::DetailDir(p) => self.toggle_detail_dir(&p),
             Hit::DetailClose => {
                 if let Some(r) = self.repo_mut() {
@@ -3727,6 +3797,9 @@ impl App {
         }
         let mx = x;
         let my = y + 1;
+        if self.pane_of(x, y) == Some(Pane::Agents) && !matches!(self.hit_at(x, y), Some(Hit::Tab(_)) | Some(Hit::Section(_))) {
+            return self.agent_menu(mx, my);
+        }
         match self.hit_at(x, y) {
             Some(Hit::GraphHeader) | Some(Hit::Splitter(Split::Col(_))) => self.header_menu(mx, my),
             // The bottom bar and the pane borders: the View menu.
@@ -4202,7 +4275,7 @@ impl App {
             KeyCode::F(3) | KeyCode::F(9) => false,
             KeyCode::F(_) => true,
             KeyCode::Char('n' | 'b' | 'p') if ctrl => true,
-            KeyCode::Char('1'..='8' | 'h' | 'j' | 'k' | 'l' | '=' | '+' | '-' | 'f') if alt => true,
+            KeyCode::Char('1'..='9' | 'h' | 'j' | 'k' | 'l' | '=' | '+' | '-' | 'f') if alt => true,
             KeyCode::Left | KeyCode::Right if alt => true,
             _ => false,
         }
@@ -4296,13 +4369,19 @@ impl App {
             self.ed_tab = k;
             return;
         }
-        let Some(i) = self.idx(t.repo) else {
-            self.ed_tabs.remove(k);
-            self.ed_tab = self.ed_tab.min(self.ed_tabs.len().saturating_sub(1));
-            return;
-        };
-        self.open_browse = t.browse;
-        self.show_file(i, t.target.clone(), t.code, t.title.clone(), None);
+        if t.repo == crate::explore::WORKSPACE {
+            if !self.open_loose_doc(&t.path, None) {
+                return;
+            }
+        } else {
+            let Some(i) = self.idx(t.repo) else {
+                self.ed_tabs.remove(k);
+                self.ed_tab = self.ed_tab.min(self.ed_tabs.len().saturating_sub(1));
+                return;
+            };
+            self.open_browse = t.browse;
+            self.show_file(i, t.target.clone(), t.code, t.title.clone(), None);
+        }
         if let Some(e) = self.editor.as_mut() {
             e.anchor = None;
             e.land = None;
@@ -4462,6 +4541,9 @@ impl App {
         if self.editor.is_none() {
             return;
         }
+        if self.editor.as_ref().is_some_and(|e| e.repo == crate::explore::WORKSPACE) {
+            return self.toast("Not in a repository: no changes to show", false);
+        }
         self.patch_view = true;
         // Scroll the patch to the line under the cursor.
         let row = self.editor.as_ref().map(|e| e.row + 1).unwrap_or(1) as u32;
@@ -4527,6 +4609,9 @@ impl App {
         match e.save() {
             Ok(()) => {
                 let (repo, path) = (e.repo, e.path.clone());
+                if let Ok(t) = std::fs::metadata(e.abs()).and_then(|m| m.modified()) {
+                    self.user_saves.insert((repo, path.clone()), t);
+                }
                 self.toast(format!("Saved {path}"), false);
                 self.after_save(repo);
                 true
@@ -4832,7 +4917,7 @@ impl App {
         let acts = hunk_actions(e);
         let (inline, fold) = (e.inline, e.fold);
         let (abs, line, col, repo) = (e.abs(), e.row + 1, e.col + 1, e.repo);
-        let dir = self.idx(repo).map(|i| self.repos[i].path.clone()).unwrap_or_default();
+        let dir = self.repo_dir(repo);
         let hint = |m: MenuItem, h: &str| MenuItem { hint: h.into(), ..m };
         let mut items = vec![];
         if !ro {
@@ -5033,7 +5118,7 @@ impl App {
                     return self.toast("Read-only: press e to edit the working copy", false);
                 }
                 let (abs, line, col, repo, modified) = (e.abs(), e.row + 1, e.col + 1, e.repo, e.modified());
-                let dir = self.idx(repo).map(|i| self.repos[i].path.clone()).unwrap_or_default();
+                let dir = self.repo_dir(repo);
                 if modified {
                     return self.toast("Save first (Ctrl+S): the external editor reads the file on disk", true);
                 }
@@ -5137,10 +5222,17 @@ impl App {
         let Some(toml::Value::Table(t)) = crate::theme::config_get("layout") else { return };
         if let Some(d) = t.get("dock").and_then(crate::dock::Dock::from_toml) {
             self.dock = d;
+            // Layouts saved before the AGENTS view: give it its column, once.
+            let docked = crate::theme::config_get("agents_docked").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !docked && !self.dock.has(Pane::Agents) {
+                self.dock.move_to(Pane::Agents, crate::dock::Drop::Edge(crate::dock::Side::Right));
+                self.save_layout();
+            }
         }
+        crate::theme::config_set("agents_docked", toml::Value::Boolean(true));
         if !self.visible(self.focus) {
             // Start on a list, not in a view that takes typing (Search, Terminal).
-            let order = [Pane::Scm, Pane::Graph, Pane::Repos, Pane::Explorer, Pane::Changes, Pane::Output, Pane::Search, Pane::Terminal];
+            let order = [Pane::Scm, Pane::Graph, Pane::Repos, Pane::Explorer, Pane::Changes, Pane::Output, Pane::Search, Pane::Terminal, Pane::Agents];
             if let Some(p) = order.into_iter().find(|p| self.visible(*p)) {
                 self.focus = p;
             }
@@ -5283,7 +5375,7 @@ impl App {
     /// Pane mode (Ctrl+p): every key acts on the layout, like zellij.
     fn pane_key(&mut self, k: KeyEvent) {
         match k.code {
-            KeyCode::Char(c @ '1'..='8') => {
+            KeyCode::Char(c @ '1'..='9') => {
                 if let Some(v) = Pane::from_number(c as u8 - b'0') {
                     self.toggle_pane(v);
                 }
@@ -5386,29 +5478,55 @@ impl App {
 impl App {
     /// Files of the active repository: (re)load them when the repository or
     /// its changes moved on. Called while the view is drawn.
+    /// List the workspace again when a repository, its status, or (every few
+    /// seconds) the files beside the repositories may have changed.
     pub fn ensure_explorer(&mut self) {
-        let Some(r) = self.repos.get(self.active) else { return };
         let mut h = std::collections::hash_map::DefaultHasher::new();
         use std::hash::{Hash, Hasher};
-        r.id.hash(&mut h);
-        if let Some(st) = &r.status {
-            for f in st.unstaged.iter().chain(&st.staged).chain(&st.conflicts) {
-                (&f.path, f.code).hash(&mut h);
+        self.root.hash(&mut h);
+        let repo_mode = self.explorer.repo_mode;
+        let active = self.repo().map(|r| r.id);
+        (repo_mode, active).hash(&mut h);
+        for r in self.repos.iter().filter(|r| !repo_mode || Some(r.id) == active) {
+            (r.id, &r.path).hash(&mut h);
+            if let Some(st) = &r.status {
+                for f in st.unstaged.iter().chain(&st.staged).chain(&st.conflicts) {
+                    (&f.path, f.code).hash(&mut h);
+                }
             }
         }
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        (secs / 5).hash(&mut h);
         let stamp = h.finish();
-        if self.explorer.repo != Some(r.id) {
-            self.explorer = crate::explore::Explorer { repo: Some(r.id), ..Default::default() };
-        }
         if self.explorer.stamp == stamp || self.explorer.loading {
             return;
         }
         self.explorer.loading = true;
-        let (id, path, tx) = (r.id, r.path.clone(), self.tx.clone());
+        let repos: Vec<(u64, PathBuf, String)> = self.repos.iter().map(|r| (r.id, r.path.clone(), r.name.clone())).collect();
+        let (root, tx) = (self.root.clone(), self.tx.clone());
+        let only = if repo_mode { self.repo().map(|r| (r.id, r.path.clone())) } else { None };
+        if repo_mode && only.is_none() {
+            self.explorer.loading = false;
+            return;
+        }
         std::thread::spawn(move || {
-            let result = crate::explore::list_files(&path);
-            let _ = tx.send(Msg::Files { repo: id, stamp, result });
+            let result = match only {
+                // The active repository alone, at the top of the tree.
+                Some((id, path)) => crate::explore::list_files(&path).map(|f| (f, vec![crate::explore::Mount { prefix: String::new(), repo: id }])),
+                None => crate::explore::list_workspace(&root, &repos),
+            };
+            let _ = tx.send(Msg::Files { stamp, result });
         });
+    }
+
+    /// Name of the workspace (its folder).
+    pub fn workspace_name(&self) -> String {
+        self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.root.to_string_lossy().into_owned())
+    }
+
+    /// Folder of repository `repo`, or the workspace folder.
+    fn repo_dir(&self, repo: u64) -> PathBuf {
+        self.idx(repo).map(|i| self.repos[i].path.clone()).unwrap_or_else(|| self.root.clone())
     }
 
     /// Status letter of a path in the active repository (' ' when unchanged).
@@ -5459,10 +5577,75 @@ impl App {
             }
             Some((p, false)) => {
                 let p = p.to_string();
-                self.open_path(self.active, &p, None, focus);
+                self.open_workspace_path(&p, None, focus);
             }
             None => {}
         }
+    }
+
+    /// Open workspace path `p` (from the Files view): in its repository, or as a
+    /// plain file beside them.
+    pub fn open_workspace_path(&mut self, p: &str, line: Option<usize>, focus: bool) {
+        match self.explorer.locate(p) {
+            (crate::explore::WORKSPACE, rel) => self.open_loose(&rel, line, focus),
+            (id, rel) => {
+                if let Some(i) = self.idx(id) {
+                    self.open_path(i, &rel, line, focus);
+                }
+            }
+        }
+    }
+
+    /// Open a file of the workspace folder that no repository holds: editable,
+    /// without a diff.
+    pub fn open_loose(&mut self, path: &str, line: Option<usize>, focus: bool) {
+        let keep = self.focus;
+        self.show_beside(Pane::Changes);
+        if self.open_loose_doc(path, line) {
+            self.focus = if focus { Pane::Changes } else { keep };
+            if focus {
+                self.pin_tab();
+            }
+        }
+    }
+
+    fn open_loose_doc(&mut self, path: &str, line: Option<usize>) -> bool {
+        use crate::explore::WORKSPACE;
+        self.save_tab_pos();
+        self.patch_view = false;
+        self.diff.repo = None;
+        self.diff.target = None;
+        self.diff.lines.clear();
+        self.diff.error = None;
+        self.diff.loading = false;
+        self.diff.title = path.to_string();
+        let same = self.editor.as_ref().is_some_and(|e| e.repo == WORKSPACE && e.path == path);
+        if !same {
+            self.park_editor();
+            let res = match self.parked.iter().position(|e| e.repo == WORKSPACE && e.path == path) {
+                Some(k) => Ok(self.parked.remove(k)),
+                None => Editor::open(WORKSPACE, self.root.clone(), Doc::new(path, Rev::Work, Rev::Work)),
+            };
+            match res {
+                Ok(e) => {
+                    self.editor = Some(e);
+                    self.editor_drag = false;
+                }
+                Err(err) => {
+                    self.toast(err, true);
+                    return false;
+                }
+            }
+        }
+        self.browsing = true;
+        if let Some(e) = self.editor.as_mut() {
+            e.land = None;
+            if let Some(l) = line {
+                e.goto_line(l);
+            }
+        }
+        self.register_tab(DiffTarget::Uncommitted { path: path.to_string(), untracked: false }, ' ', path.to_string(), true);
+        true
     }
 
     fn explorer_key(&mut self, k: KeyEvent) {
@@ -5503,7 +5686,8 @@ impl App {
             }
             KeyCode::Char('.') => {
                 // Reveal the file shown in the file view.
-                if let Some(p) = self.editor.as_ref().map(|ed| ed.path.clone()) {
+                if let Some((repo, p)) = self.editor.as_ref().map(|ed| (ed.repo, ed.path.clone())) {
+                    let p = self.explorer.workspace_path(repo, &p);
                     self.explorer.reveal(&p);
                 }
             }
@@ -5511,6 +5695,7 @@ impl App {
                 self.set_focus(Pane::Search);
                 self.search.field = Some(crate::explore::SField::Query);
             }
+            KeyCode::Char('w') => self.explorer.toggle_mode(),
             _ => {}
         }
     }
@@ -5537,11 +5722,22 @@ impl App {
             .map(|(_, r)| (r.id, r.path.clone(), r.name.clone()))
             .collect();
         let tx = self.tx.clone();
+        // The workspace folder beside the repositories, when it is not one of them.
+        let loose = (self.search.all && !self.repos.iter().any(|r| self.root.starts_with(&r.path)))
+            .then(|| (self.root.clone(), crate::explore::mounts(&self.root, &self.repos.iter().map(|r| (r.id, r.path.clone(), r.name.clone())).collect::<Vec<_>>()), self.workspace_name()));
         std::thread::spawn(move || {
             let mut all = vec![];
             let mut cut = false;
             let mut left = crate::explore::MAX_MATCHES;
             let mut err = None;
+            if let Some((root, mounts, name)) = loose {
+                let files = crate::explore::loose_files(&root, &mounts);
+                if let Ok((f, c)) = crate::explore::grep_loose(&root, &files, &name, &q, left) {
+                    left -= f.iter().map(|f| f.matches.len()).sum::<usize>();
+                    all.extend(f);
+                    cut |= c;
+                }
+            }
             for (id, path, name) in repos {
                 match crate::explore::grep(&path, id, &name, &q, left) {
                     Ok((f, c)) => {
@@ -5590,8 +5786,16 @@ impl App {
                 let (repo, path, line) = (f.repo, f.path.clone(), m.line);
                 // The match, in chars (the editor counts chars).
                 let span = m.ranges.first().map(|&(a, b)| (m.text[..a].chars().count(), m.text[..b].chars().count()));
-                if let Some(i) = self.repos.iter().position(|r| r.id == repo) {
+                let found = if repo == crate::explore::WORKSPACE {
+                    self.open_loose(&path, Some(line.saturating_sub(1)), focus);
+                    true
+                } else if let Some(i) = self.repos.iter().position(|r| r.id == repo) {
                     self.open_path(i, &path, Some(line.saturating_sub(1)), focus);
+                    true
+                } else {
+                    false
+                };
+                if found {
                     // Select it, so it stands out.
                     if let (Some(e), Some((a, b))) = (self.editor.as_mut(), span) {
                         let row = line.saturating_sub(1);
@@ -5686,50 +5890,286 @@ impl App {
         }
     }
 
-    fn terminal_key(&mut self, k: KeyEvent) {
-        match self.term.as_mut() {
-            // Enter on an exited shell starts a new one (on the next draw).
-            Some(t) if t.exited => {
-                if k.code == KeyCode::Enter {
-                    self.term = None;
-                }
+    pub fn sessions(&self, p: Pane) -> &crate::sessions::Sessions {
+        if p == Pane::Agents { &self.agents } else { &self.shells }
+    }
+
+    pub fn sessions_mut(&mut self, p: Pane) -> &mut crate::sessions::Sessions {
+        if p == Pane::Agents { &mut self.agents } else { &mut self.shells }
+    }
+
+    fn push_session(&mut self, p: Pane, title: String, dir: PathBuf, program: Option<crate::term::Program>, agent: Option<crate::sessions::AgentRun>) {
+        let id = self.next_session;
+        self.next_session += 1;
+        let set = self.sessions_mut(p);
+        set.list.push(crate::sessions::Session { id, title, program, dir, term: None, error: None, agent });
+        set.active = set.list.len() - 1;
+    }
+
+    pub fn new_shell(&mut self) {
+        let title = self.shells.fresh_title(&crate::term::shell_name());
+        // In the workspace folder, common to every repository (like the agent).
+        let dir = self.root.clone();
+        self.push_session(Pane::Terminal, title, dir, None, None);
+    }
+
+    /// Alt+N / "+": a new shell.
+    fn new_session(&mut self, p: Pane) {
+        if p == Pane::Terminal {
+            self.new_shell();
+        }
+    }
+
+    /// Dirty files of every repository now, with their modification time.
+    fn snapshot_repos(&self) -> HashMap<u64, crate::sessions::Snapshot> {
+        self.repos
+            .iter()
+            .filter_map(|r| {
+                let st = r.status.as_ref()?;
+                Some((r.id, st.staged.iter().chain(&st.unstaged).chain(&st.conflicts).map(|f| (f.path.clone(), crate::sessions::mtime(&r.path, &f.path))).collect()))
+            })
+            .collect()
+    }
+
+    /// The agent chosen once in the AGENTS view (`agent` in config.toml).
+    pub fn configured_agent(&self) -> Option<crate::sessions::Agent> {
+        let name = crate::theme::config_get("agent")?.as_str()?.to_string();
+        crate::sessions::agents().into_iter().find(|a| a.name == name)
+    }
+
+    /// The launcher's choice: remember it everywhere, then start it.
+    pub fn choose_agent(&mut self, k: usize) {
+        let Some(agent) = crate::sessions::agents().into_iter().nth(k) else { return };
+        if crate::sessions::resolve(&agent.command).is_none() {
+            return self.not_installed(&agent);
+        }
+        crate::theme::config_set("agent", toml::Value::String(agent.name.clone()));
+        self.start_agent(&agent);
+        self.set_focus(Pane::Agents);
+    }
+
+    fn not_installed(&mut self, agent: &crate::sessions::Agent) {
+        let cmd = crate::sessions::split_command(&agent.command).into_iter().next().unwrap_or_default();
+        let mut msg = format!("revisor starts `{cmd}` from your PATH, and it is not there.");
+        let url = agent.url.clone();
+        if !url.is_empty() {
+            msg.push_str(&format!("\n\nInstall {} from {url}, then try again.", agent.name));
+        }
+        let mut d = Dialog::new(format!("{} is not installed", agent.name), msg);
+        if !url.is_empty() {
+            d = d.ok("Open website", move |_, _| crate::sessions::open_url(&url));
+        }
+        self.dialog = Some(d);
+    }
+
+    /// The agent's session, in the workspace folder (common to every repository).
+    fn start_agent(&mut self, agent: &crate::sessions::Agent) {
+        let Some(program) = crate::sessions::resolve(&agent.command) else { return };
+        self.agents.list.clear();
+        let run = crate::sessions::AgentRun { before: self.snapshot_repos() };
+        let root = self.root.clone();
+        self.push_session(Pane::Agents, agent.name.clone(), root, Some(program), Some(run));
+    }
+
+    /// "⇄ Change agent": stop the current one (asking if it runs), forget it, show the launcher.
+    pub fn change_agent(&mut self) {
+        let forget = |app: &mut App| {
+            app.agents.list.clear();
+            crate::theme::config_set("agent", toml::Value::String(String::new()));
+            for i in 0..app.repos.len() {
+                app.update_agent_touched(i);
             }
-            Some(t) => {
-                // Shift+PageUp/PageDown scroll the history, like most terminals.
-                match (k.code, k.modifiers.contains(KeyModifiers::SHIFT)) {
-                    (KeyCode::PageUp, true) => t.scroll(10),
-                    (KeyCode::PageDown, true) => t.scroll(-10),
-                    _ => {
-                        t.key(k);
+            app.reveal(Pane::Agents);
+            app.set_focus(Pane::Agents);
+        };
+        match self.agents.current() {
+            Some(s) if !s.exited() && s.term.is_some() => {
+                let name = s.title.clone();
+                self.dialog = Some(
+                    Dialog::new("Change agent", format!("{name} is running; changing the agent stops it."))
+                        .danger()
+                        .ok("Stop and change", move |app, _| forget(app)),
+                );
+            }
+            _ => forget(self),
+        }
+    }
+
+    /// Right-click on the AGENTS view.
+    fn agent_menu(&mut self, x: u16, y: u16) {
+        let mut items = vec![];
+        if let Some(s) = self.agents.current() {
+            let name = s.title.clone();
+            items.push(item(format!("Restart {name}"), |app| {
+                if let Some(a) = app.configured_agent() {
+                    app.start_agent(&a);
+                }
+            }));
+        }
+        items.push(item("Change agent…", |app| app.change_agent()));
+        self.menu = Some(Menu::new(x, y, items).titled("Agent"));
+    }
+
+    /// Close session `k`; a running agent asks first.
+    fn close_session(&mut self, p: Pane, k: usize) {
+        let Some(s) = self.sessions(p).list.get(k) else { return };
+        if s.agent.is_some() && !s.exited() && s.term.is_some() {
+            let name = s.title.clone();
+            self.dialog = Some(
+                Dialog::new(format!("Stop {name}?"), format!("{name} is still running in this session; closing it ends the process."))
+                    .danger()
+                    .ok("Stop", move |app, _| app.drop_session(p, k)),
+            );
+            return;
+        }
+        self.drop_session(p, k);
+    }
+
+    fn drop_session(&mut self, p: Pane, k: usize) {
+        self.sessions_mut(p).close(k);
+        if p == Pane::Agents {
+            for i in 0..self.repos.len() {
+                self.update_agent_touched(i);
+            }
+        }
+    }
+
+    /// Keys typed into a session (or the agent launcher).
+    fn session_key(&mut self, p: Pane, k: KeyEvent) {
+        if p == Pane::Agents && self.agents.list.is_empty() {
+            let n = crate::sessions::agents().len();
+            match k.code {
+                KeyCode::Up | KeyCode::Char('k') => self.agents.launcher = self.agents.launcher.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => self.agents.launcher = (self.agents.launcher + 1).min(n.saturating_sub(1)),
+                KeyCode::Enter => self.choose_agent(self.agents.launcher),
+                _ => {}
+            }
+            return;
+        }
+        let Some(s) = self.sessions_mut(p).current_mut() else { return };
+        if s.exited() {
+            // Enter starts the program again (on the next draw).
+            if k.code == KeyCode::Enter {
+                s.term = None;
+                s.error = None;
+            }
+            return;
+        }
+        let Some(t) = s.term.as_mut() else { return };
+        // Shift+PageUp/PageDown scroll the history, like most terminals.
+        match (k.code, k.modifiers.contains(KeyModifiers::SHIFT)) {
+            (KeyCode::PageUp, true) => t.scroll(10),
+            (KeyCode::PageDown, true) => t.scroll(-10),
+            _ => {
+                t.key(k);
+            }
+        }
+    }
+
+    /// Start the shown session if needed and fit it to the view (called while drawing).
+    pub fn ensure_session(&mut self, p: Pane, rows: u16, cols: u16) {
+        if p == Pane::Terminal && self.shells.list.is_empty() {
+            self.new_shell();
+        }
+        if p == Pane::Agents && self.agents.list.is_empty() {
+            match self.configured_agent() {
+                Some(a) if crate::sessions::resolve(&a.command).is_some() => self.start_agent(&a),
+                _ => return,
+            }
+        }
+        let tx = self.tx.clone();
+        let Some(s) = self.sessions_mut(p).current_mut() else { return };
+        if s.term.is_none() && s.error.is_none() {
+            let id = s.id;
+            match crate::term::Terminal::spawn(&s.dir, rows, cols, s.program.as_ref(), move |c| {
+                let _ = tx.send(Msg::Term { id, chunk: c });
+            }) {
+                Ok(t) => s.term = Some(t),
+                Err(e) => s.error = Some(e),
+            }
+        }
+        if let Some(t) = s.term.as_mut() {
+            t.resize(rows, cols);
+        }
+    }
+
+    /// Ctrl+click on a session's screen: open the file:line or URL there.
+    fn open_term_link(&mut self, p: Pane, row: u16, col: u16) {
+        let Some(s) = self.sessions(p).current() else { return };
+        let Some(t) = s.term.as_ref() else { return };
+        let scr = t.parser.screen();
+        let (_, cols) = scr.size();
+        // One char per cell, so that `col` indexes the text.
+        let line: String = (0..u16::from(cols))
+            .map(|c| scr.cell(row, c).filter(|x| x.has_contents()).and_then(|x| x.contents().chars().next()).unwrap_or(' '))
+            .collect();
+        let dir = s.dir.clone();
+        match crate::sessions::link_at(&line, col as usize) {
+            Some(crate::sessions::Link::Url(u)) => {
+                self.toast(format!("Opening {u}"), false);
+                crate::sessions::open_url(&u);
+            }
+            Some(crate::sessions::Link::File { path, line, .. }) => {
+                let roots: Vec<PathBuf> = self.repos.iter().map(|r| r.path.clone()).collect();
+                match crate::sessions::locate(&path, &dir, &roots) {
+                    Some((i, rel)) => {
+                        // You asked to see it: even when the editor shares this view's group.
+                        self.reveal(Pane::Changes);
+                        self.open_path(i, &rel, line.map(|l| l - 1), true);
                     }
+                    None => match self.loose_rel(&path, &dir) {
+                        // A file beside the repositories.
+                        Some(rel) => {
+                            self.reveal(Pane::Changes);
+                            self.open_loose(&rel, line.map(|l| l - 1), true);
+                        }
+                        None => self.toast(format!("{path}: not a file of the workspace"), true),
+                    },
                 }
             }
             None => {}
         }
     }
 
-    /// Start the shell if the view shows and has none yet (called while drawing).
-    pub fn ensure_terminal(&mut self, rows: u16, cols: u16) {
-        if self.term.is_none() {
-            let dir = self.repo().map(|r| r.path.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-            let tx = self.tx.clone();
-            match crate::term::Terminal::spawn(&dir, rows, cols, move |c| {
-                let _ = tx.send(Msg::Term(c));
-            }) {
-                Ok(t) => self.term = Some(t),
-                Err(e) => self.toast(e, true),
+    /// The workspace-relative path of `path` (absolute, or relative to `cwd`),
+    /// when it names a file of the workspace folder.
+    fn loose_rel(&self, path: &str, cwd: &std::path::Path) -> Option<String> {
+        let p = std::path::Path::new(path);
+        let abs = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+        if !abs.is_file() {
+            return None;
+        }
+        let abs = crate::git::canonical(&abs);
+        let root = crate::git::canonical(&self.root);
+        let rel = abs.strip_prefix(&root).ok()?;
+        Some(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+    }
+
+    /// Recompute which changed files of repository `i` an agent touched.
+    fn update_agent_touched(&mut self, i: usize) {
+        let r = &self.repos[i];
+        let mut set = HashSet::new();
+        let snaps: Vec<&crate::sessions::Snapshot> = self.agents.list.iter().filter_map(|s| s.agent.as_ref()?.before.get(&r.id)).collect();
+        if let (Some(st), false) = (r.status.as_ref(), snaps.is_empty()) {
+            for f in st.staged.iter().chain(&st.unstaged).chain(&st.conflicts) {
+                let now = crate::sessions::mtime(&r.path, &f.path);
+                if self.user_saves.get(&(r.id, f.path.clone())).is_some_and(|t| Some(*t) == now) {
+                    continue;
+                }
+                if snaps.iter().any(|snap| snap.get(&f.path).is_none_or(|before| *before != now)) {
+                    set.insert(f.path.clone());
+                }
             }
         }
-        if let Some(t) = self.term.as_mut() {
-            t.resize(rows, cols);
-        }
+        let id = r.id;
+        self.agent_touched.insert(id, set);
     }
 
     fn scroll_view(&mut self, p: Pane, d: i32) {
         let add = |v: usize, max: usize| ((v as i64 + d as i64).max(0) as usize).min(max);
         match p {
-            Pane::Terminal => {
-                if let Some(t) = self.term.as_mut() {
+            Pane::Terminal | Pane::Agents => {
+                if let Some(t) = self.sessions_mut(p).current_mut().and_then(|s| s.term.as_mut()) {
                     t.scroll(-d as isize);
                 }
             }
@@ -5742,6 +6182,16 @@ impl App {
                 self.search.scroll = add(self.search.scroll, self.search.rows.len().saturating_sub(h));
             }
         }
+    }
+}
+
+/// A path for titles: the home folder as `~`.
+pub fn short_home(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().into_owned();
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+    match s.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with(['/', '\\'])) => format!("~{rest}"),
+        _ => s,
     }
 }
 
