@@ -106,6 +106,8 @@ while turning the wheel to scroll a page at a time.
 
 The status bar shows only the modes; `F1` lists every key.
 
+Tip: `F1` also works while a dialog is open.
+
 | | |
 |---|---|
 | Anywhere | `Alt+1`–`9` go to a view (plain `1`–`9` in lists) · `Alt+hjkl` move focus · `m` / right-click menu · `F1` help · `q` quit |
