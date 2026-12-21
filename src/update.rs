@@ -104,16 +104,19 @@ fn now() -> u64 {
 }
 
 /// Automatic background check allowed now? No if disabled by config
-/// (`check_updates = false`) or `REVISOR_NO_UPDATE_CHECK`, or checked < 24 h ago.
+/// (`check_updates = false`) or `REVISOR_NO_UPDATE_CHECK`, or checked < 1 h ago.
+/// For the checks while revisor stays open; at start it always checks.
 pub fn should_check_now() -> bool {
-    if std::env::var_os("REVISOR_NO_UPDATE_CHECK").is_some() {
-        return false;
-    }
-    if let Some(toml::Value::Boolean(false)) = crate::theme::config_get("check_updates") {
+    if !checks_enabled() {
         return false;
     }
     let last = std::fs::read_to_string(stamp_path()).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
-    now().saturating_sub(last) >= 24 * 3600
+    now().saturating_sub(last) >= 3600
+}
+
+/// Update checks are on: not `check_updates = false`, not `REVISOR_NO_UPDATE_CHECK`.
+pub fn checks_enabled() -> bool {
+    std::env::var_os("REVISOR_NO_UPDATE_CHECK").is_none() && !matches!(crate::theme::config_get("check_updates"), Some(toml::Value::Boolean(false)))
 }
 
 /// Record that a check just happened.

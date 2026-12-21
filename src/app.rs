@@ -252,10 +252,10 @@ pub enum Hit {
     EditorPatch,
     /// Action button on the change under the cursor.
     EditorHunk(HunkAct),
-    /// "Update available" badge in the status bar.
-    Update,
     /// The theme button at the right of the status bar.
     Theme,
+    /// "⬆ 0.5.0" on the tab bar: a new release is out, click to install.
+    Update,
     /// A row of the Settings panel.
     Setting(usize),
     /// A tab of the tab bar, its +, and the agent drawer button.
@@ -651,6 +651,10 @@ pub struct App {
     last_disk_check: Instant,
     /// A newer release found on GitHub.
     pub update: Option<crate::update::Release>,
+    /// When the last automatic update check started (one at a time, hourly).
+    update_try: Option<Instant>,
+    /// The check made at start: a new release found by it opens the update dialog.
+    update_popup: bool,
     pub update_running: bool,
     /// Re-exec revisor after quitting (after a self-update).
     pub restart: bool,
@@ -757,6 +761,8 @@ impl App {
             base_generation: 0,
             last_disk_check: Instant::now(),
             update: None,
+            update_try: None,
+            update_popup: false,
             update_running: false,
             restart: false,
         };
@@ -779,10 +785,24 @@ impl App {
             app.request_status(i);
         }
         app.request_log(app.active);
-        if crate::update::should_check_now() {
+        // At every start, whenever the last check was.
+        if crate::update::checks_enabled() {
+            app.update_try = Some(Instant::now());
+            app.update_popup = true;
             app.check_updates(false);
         }
         app
+    }
+
+    /// The hourly check for a new release, at start and while revisor stays open.
+    fn auto_update_check(&mut self) {
+        if self.update.is_some() || self.update_try.is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
+            return;
+        }
+        if crate::update::should_check_now() {
+            self.update_try = Some(Instant::now());
+            self.check_updates(false);
+        }
     }
 
     pub fn add_repo(&mut self, p: PathBuf) -> Option<usize> {
@@ -825,6 +845,7 @@ impl App {
     /// Periodic work: refresh statuses, expire toasts, animate spinner.
     pub fn tick(&mut self) {
         let now = Instant::now();
+        self.auto_update_check();
         if self.dock.shown(Pane::Pulls) {
             let i = self.active;
             if self.repos.get(i).is_some_and(|r| self.pulls.get(&r.id).is_none_or(|p| !p.loaded && !p.loading)) {
@@ -1219,7 +1240,7 @@ impl App {
             Msg::UpdateCheck { manual, result } => match result {
                 Ok(Some(r)) => {
                     self.update = Some(r.clone());
-                    if manual {
+                    if manual || (std::mem::take(&mut self.update_popup) && self.dialog.is_none()) {
                         self.update_dialog();
                     } else {
                         self.toast(format!("revisor {} is available: press U to update", r.version), false);
@@ -7956,10 +7977,11 @@ impl App {
     pub fn check_updates(&mut self, manual: bool) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            if !manual {
+            let result = crate::update::check_latest();
+            // A failed check (offline, rate limit) is tried again next hour.
+            if !manual && result.is_ok() {
                 crate::update::mark_checked();
             }
-            let result = crate::update::check_latest();
             let _ = tx.send(Msg::UpdateCheck { manual, result });
         });
     }

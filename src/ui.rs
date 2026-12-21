@@ -211,7 +211,9 @@ fn draw_tabbar(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let vertical = r.height > 1;
     fill(buf, r, Style::new().bg(th.popup_bg).fg(th.fg));
     let drawer = " ⚙ Settings ";
-    let dw = drawer.width() as u16;
+    let upd = app.update.as_ref().map(|u| format!(" ⬆ {} ", u.version)).unwrap_or_default();
+    let uw = upd.width() as u16;
+    let dw = drawer.width() as u16 + if vertical { 0 } else { uw + 1 };
     let mut x = r.x;
     let mut y = r.y;
     for k in 0..app.tabs.len() {
@@ -261,6 +263,14 @@ fn draw_tabbar(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     fill(buf, dr, dst);
     put_trunc(buf, dr.x, dr.y, dr.width, drawer, dst);
     app.hits.push((dr, Hit::Theme));
+    // A new release: always in sight, until it is installed.
+    if uw > 0 {
+        let ur = if vertical { Rect { x: r.x, y: r.bottom().saturating_sub(2), width: r.width, height: 1 } } else { Rect { x: dr.x.saturating_sub(uw + 1), y: r.y, width: uw, height: 1 } };
+        let ust = if hovered(app, ur) { Style::new().fg(th.on_accent).bg(th.green) } else { Style::new().fg(th.green).bg(th.sel_dim).add_modifier(Modifier::BOLD) };
+        fill(buf, ur, ust);
+        put_trunc(buf, ur.x, ur.y, ur.width, &upd, ust);
+        app.hits.push((ur, Hit::Update));
+    }
 }
 
 /// Frame of a group with its tabs on the top border ("1 REPOSITORIES", or
@@ -2991,22 +3001,17 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
         let busy: Vec<String> = app.repos.iter().flat_map(|rp| rp.busy.iter().map(move |b| format!("{b} ({})", rp.name))).collect();
         if busy.is_empty() { None } else { Some((format!("{} {}", SPINNER[app.spinner % SPINNER.len()], busy.join(", ")), fg(th.accent))) }
     };
-    let mut update_badge = false;
     let msg = msg.or_else(|| {
         if app.update_running {
             Some((format!("{} Updating revisor…", SPINNER[app.spinner % SPINNER.len()]), fg(th.accent)))
         } else {
-            update_badge = true;
-            app.update.as_ref().map(|u| (format!("⬆ revisor {} available (U)", u.version), bold(th.accent)))
+            None
         }
     });
     if let Some((m, st)) = msg {
         let w = (m.width() as u16 + 2).min(r.width / 2);
         right_w = w;
         put_trunc(buf, r.right() - w, r.y, w - 1, &m, st);
-        if update_badge {
-            app.hits.push((Rect { x: r.right() - w, y: r.y, width: w, height: 1 }, Hit::Update));
-        }
     }
     let limit = r.right().saturating_sub(right_w + 1);
     for (k, l, act) in hints {

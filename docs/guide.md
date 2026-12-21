@@ -239,7 +239,7 @@ File icons start as colored dots, which work with any font; with a
 [Nerd Font](https://www.nerdfonts.com) in your terminal, press `I` for the Seti or
 Material icons.
 
-revisor checks GitHub for a new release once a day; `U` installs it in place.
+revisor checks GitHub for a new release at every start (and hourly while open); a new one opens the update dialog and stays as `⬆` on the tab bar. `U` installs it in place.
 `check_updates = false` or `REVISOR_NO_UPDATE_CHECK=1` turns that off.
 
 ## Builds
