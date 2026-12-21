@@ -167,11 +167,17 @@ in for that host, or the forge's own error.
 
 ## Views and layout
 
-Nine views with a number: **1** Repositories, **2** Source Control, **3** Git Graph,
-**4** Editor, **5** Pull Requests, **6** Files, **7** Search (`git grep`), **8**
-Terminal (shells, as many as you like, listed on the right), **9** Agents. Output
-(every git command revisor runs) has no number: it opens by itself on errors, and from
-the menu.
+Views are grouped in **tabs**, each with its own layout and its own editor. A first
+start has three: **Workspace** (the agent, Files and Search, an editor), **Changes**
+(Source Control, Git Graph, the diff) and **Reviews** (pull requests and their files).
+`Alt+1`–`9` go to a tab. `+` adds one; right-click a tab to add a view, rename it,
+reset its layout, move or close it. The repositories are in every tab, with one
+selection for all. The tab bar goes on top, at the bottom or on the left: see Settings
+(`⚙ Settings` at the end of the tab bar, or `,`).
+
+The views: Repositories, Source Control, Git Graph, Editor, Pull Requests, Files,
+Search (`git grep`), Terminal (shells, as many as you like), Agents, and Output (every
+git command revisor runs; it opens by itself on errors).
 
 Files, Search, Terminal and Agents work on the whole workspace folder: its repositories
 (with their branch) and the files beside them, like launch scripts or local settings,
@@ -187,26 +193,26 @@ remembers its own Fold / Inline / Patch toggles.
 Views live in tabbed groups. **Drag a tab** by its title onto another group's tabs, onto
 one side of a group to split it, or onto a screen edge to make a new bar. Drag borders
 to resize. `_` folds a group in place, with all its tabs, to one line (or a narrow
-column); click it, or press one of its numbers, to open it again. `×` closes a view,
-its number brings it back. The layout is saved.
+column); click it to open it again. `×` closes a view; the tab's menu (Add View) brings
+it back. Layouts are saved.
 
 To move fast through a long file or list, drag its scrollbar, or hold Shift or Alt
 while turning the wheel to scroll a page at a time.
 
 ## Keys
 
-The status bar shows only the modes; `F1` lists every key.
+The status bar shows only the modes, each view its own keys on its bottom border; `F1` lists every key.
 
 | | |
 |---|---|
-| Anywhere | `Alt+1`–`9` go to a view (plain `1`–`9` in lists) · `Alt+hjkl` move focus · `m` / right-click menu · `F1` help · `q` quit |
-| Modes | `Ctrl+p` views: `1`–`9` show/hide, `HJKL` move, `x` close, `s` side bar, `z` zoom, `r` reset · `Ctrl+n` resize |
+| Anywhere | `Alt+1`–`9` go to a tab (plain `1`–`9` in lists) · `Alt+arrows` move focus · `m` / right-click menu · `,` settings · `F1` help · `q` quit |
+| Modes | `Ctrl+p` views: `a` add, `HJKL` move, `x` close, `s` side bar, `z` zoom · `Ctrl+n` resize |
 | Repositories | `[` `]` previous/next · `f` fetch · `p` pull · `P` push · `S` sync |
 | Source Control | `Space` stage/unstage · `r` reviewed · `d` discard · `i` message · `Ctrl+Enter` commit |
 | File view | `Ctrl+PgUp`/`Ctrl+PgDn` previous/next tab · `Ctrl+W` close tab · `Ctrl+S` save · `Alt+V` reviewed & next · `Alt+N`/`Alt+P` next/previous change · `Alt+S`/`Alt+R`/`Alt+U` stage/revert/unstage · `Alt+C` fold · `Alt+X` patch |
 | Pull Requests | `Enter` open · `Space` reviewed · `a` reply · `x` resolve · `c` comment · `m` approve / request changes · `Esc` back · in a file `Alt+M` comments on the selected lines |
 | Search | type to search · `Alt+C` case · `Alt+W` word · `Alt+R` regex · `Tab` files to include |
-| Terminal, Agents | everything goes to the program except `Alt+1`–`9` and `Alt+hjkl` · `Ctrl+click` opens a file:line · Terminal: `Alt+N` new shell, `Alt+W` close, `Alt+,`/`Alt+.` switch |
+| Terminal, Agents | everything goes to the program except `Alt+1`–`9` and `Alt+arrows` · `Ctrl+click` opens a file:line · Terminal: `Alt+N` new shell, `Alt+W` close, `Alt+,`/`Alt+.` switch |
 
 ## Themes and config
 
@@ -220,9 +226,12 @@ fg = "#e8e3f5"
 accent = "#ff2a6d"
 ```
 
-**Settings** (`,`, or ⚙ Settings at the right of the status bar) gathers the theme,
-the file icons, the coding agent, the commit message rules, the external editor and
-update checks, each with what it does.
+**Settings** (`,`, or ⚙ Settings at the end of the tab bar) gathers the theme,
+the file icons, the coding agent, the commit message rules, the external editor, update
+checks and where the tabs go. It warns only about what would not work: an agent or
+editor not on your PATH, or icons that need a Nerd Font when your terminal's font is
+not one (read from Windows Terminal and Alacritty; WezTerm, Ghostty and kitty draw the
+icons themselves; `nerd_font = true` or `false` in config.toml settles it by hand).
 
 For themes, `revisor theme-install FILE` adds one, `revisor theme-export NAME` prints one. Settings
 live in `~/.config/revisor/config.toml` (`theme`, `icons`, `editor`, `check_updates`…).

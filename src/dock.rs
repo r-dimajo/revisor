@@ -22,8 +22,7 @@ pub enum View {
     Pulls,
 }
 
-/// Every view: the first nine have the numbers 1-9; Output (read only, it
-/// opens by itself on errors) has none.
+/// Every view, in menu order; Output (read only) opens by itself on errors.
 pub const VIEWS: [View; 10] = [View::Repos, View::Scm, View::Graph, View::Changes, View::Pulls, View::Explorer, View::Search, View::Terminal, View::Agents, View::Output];
 
 impl View {
@@ -33,23 +32,6 @@ impl View {
     }
 
     /// Number shown in tabs and pressed to jump there (1-9), if it has one.
-    pub fn number(self) -> Option<u8> {
-        let i = self.index();
-        (i < 9).then_some(i as u8 + 1)
-    }
-
-    /// The number as shown in tabs, or a mark for a view without one.
-    pub fn badge(self) -> String {
-        self.number().map(|n| n.to_string()).unwrap_or_else(|| "≡".into())
-    }
-
-    pub fn from_number(n: u8) -> Option<View> {
-        if !(1..=9).contains(&n) {
-            return None;
-        }
-        VIEWS.get(n as usize - 1).copied()
-    }
-
     pub fn title(self) -> &'static str {
         match self {
             View::Repos => "REPOSITORIES",
@@ -96,7 +78,7 @@ impl View {
         }
     }
 
-    fn from_key(s: &str) -> Option<View> {
+    pub fn from_key(s: &str) -> Option<View> {
         VIEWS.iter().copied().find(|v| v.key() == s)
     }
 }
@@ -230,6 +212,67 @@ impl Dock {
             ],
         };
         Dock { root, next_id: 200, home: vec![], stash: None }
+    }
+
+    /// Workspace tab: the agent beside the files and the editor.
+    pub fn workspace() -> Dock {
+        let g = |id, tabs: &[View]| Node::Group(Group { id, tabs: tabs.to_vec(), active: 0, collapsed: false });
+        let root = Node::Split {
+            id: 100,
+            dir: Dir::Row,
+            kids: vec![
+                (0.18, g(1, &[View::Repos])),
+                (0.42, Node::Split { id: 101, dir: Dir::Col, kids: vec![(0.4, g(2, &[View::Explorer, View::Search])), (0.6, g(3, &[View::Changes]))] }),
+                (0.40, g(4, &[View::Agents])),
+            ],
+        };
+        Dock { root, next_id: 200, home: vec![], stash: None }
+    }
+
+    /// Changes tab: source control and the graph beside the diff.
+    pub fn changes() -> Dock {
+        let g = |id, tabs: &[View]| Node::Group(Group { id, tabs: tabs.to_vec(), active: 0, collapsed: false });
+        let root = Node::Split {
+            id: 100,
+            dir: Dir::Row,
+            kids: vec![
+                (0.18, g(1, &[View::Repos])),
+                (0.32, Node::Split { id: 101, dir: Dir::Col, kids: vec![(0.55, g(2, &[View::Scm])), (0.45, g(3, &[View::Graph]))] }),
+                (0.50, g(4, &[View::Changes, View::Output])),
+            ],
+        };
+        Dock { root, next_id: 200, home: vec![], stash: None }
+    }
+
+    /// Reviews tab: the pull requests beside their files.
+    pub fn reviews() -> Dock {
+        let g = |id, tabs: &[View]| Node::Group(Group { id, tabs: tabs.to_vec(), active: 0, collapsed: false });
+        let root = Node::Split { id: 100, dir: Dir::Row, kids: vec![(0.18, g(1, &[View::Repos])), (0.32, g(2, &[View::Pulls])), (0.50, g(3, &[View::Changes]))] };
+        Dock { root, next_id: 200, home: vec![], stash: None }
+    }
+
+    /// A new tab: the repositories and an editor, to fill as you like.
+    pub fn minimal() -> Dock {
+        let g = |id, tabs: &[View]| Node::Group(Group { id, tabs: tabs.to_vec(), active: 0, collapsed: false });
+        let root = Node::Split { id: 100, dir: Dir::Row, kids: vec![(0.2, g(1, &[View::Repos])), (0.8, g(2, &[View::Changes]))] };
+        Dock { root, next_id: 200, home: vec![], stash: None }
+    }
+
+    /// Every tab has the repositories: put them back on the left if missing.
+    pub fn ensure_repos(&mut self) {
+        if !self.has(View::Repos) {
+            self.move_to(View::Repos, Drop::Edge(Side::Left));
+            if let Node::Split { kids, .. } = &mut self.root {
+                if kids.len() >= 2 {
+                    let total: f32 = kids.iter().map(|k| k.0).sum();
+                    let rest: f32 = kids[1..].iter().map(|k| k.0).sum();
+                    kids[0].0 = total * 0.18;
+                    for k in &mut kids[1..] {
+                        k.0 = k.0 / rest * total * 0.82;
+                    }
+                }
+            }
+        }
     }
 
     fn fresh_id(&mut self) -> u32 {
@@ -1025,6 +1068,24 @@ mod tests {
         let p2 = d.place(area());
         let gh = |p: &Placed| p.groups.iter().find(|(g, _)| *g == d.group_of(View::Graph).unwrap().id).unwrap().1.height;
         assert!(gh(&p2) > gh(&p));
+    }
+
+    #[test]
+    fn tab_layouts_have_the_repositories() {
+        for d in [Dock::workspace(), Dock::changes(), Dock::reviews(), Dock::minimal()] {
+            assert!(d.has(View::Repos));
+            assert!(d.has(View::Changes));
+        }
+        assert!(!Dock::workspace().has(View::Terminal));
+        let mut d = Dock::from_toml(&Dock::changes().to_toml()).unwrap();
+        d.close(View::Repos);
+        assert!(!d.has(View::Repos));
+        d.ensure_repos();
+        assert!(d.has(View::Repos));
+        let p = d.place(area());
+        let repos = d.group_of(View::Repos).unwrap().id;
+        let r = p.groups.iter().find(|(g, _)| *g == repos).unwrap().1;
+        assert_eq!(r.x, 0);
     }
 
     #[test]

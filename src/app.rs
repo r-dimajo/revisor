@@ -54,7 +54,6 @@ pub enum BarAct {
     Close,
     SideBar,
     Zoom,
-    ResetLayout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,7 +242,6 @@ pub enum Hit {
     DialogArea,
     Help,
     GraphHeader,
-    Section(u8),
     /// Text area of the built-in editor.
     EditorText,
     /// Clickable label in the editor title (toggle inline diff).
@@ -260,6 +258,9 @@ pub enum Hit {
     Theme,
     /// A row of the Settings panel.
     Setting(usize),
+    /// A tab of the tab bar, its +, and the agent drawer button.
+    LTab(usize),
+    LTabNew,
     SettingsArea,
     /// A key hint in the bottom bar.
     Bar(BarAct),
@@ -444,9 +445,11 @@ impl Repo {
 #[derive(Default, Clone, Copy)]
 pub struct Areas {
     pub main: Rect,
+    /// The tab bar.
+    pub tabbar: Rect,
     /// The Settings panel, when open.
     pub settings: Rect,
-    /// Group rectangle of each view on screen (empty when not shown), by `View::number() - 1`.
+    /// Group rectangle of each view on screen (empty when not shown), by `View::index()`.
     pub views: [Rect; crate::dock::VIEWS.len()],
     pub repos: Rect,
     pub scm: Rect,
@@ -467,6 +470,7 @@ pub struct Areas {
     pub out_body: Rect,
 }
 
+#[derive(Default)]
 pub struct DiffView {
     pub title: String,
     pub repo: Option<u64>,
@@ -549,8 +553,12 @@ pub struct App {
     pub col_target: usize,
     pub mode: Mode,
     pub editing: Editing,
-    /// The pane layout: groups of tabbed views (see dock.rs).
+    /// The pane layout of the tab shown: groups of tabbed views (see dock.rs).
     pub dock: crate::dock::Dock,
+    /// The tabs (Workspace, Changes, Reviews…); the one shown keeps its
+    /// layout in `dock` and its editor in the editor fields.
+    pub tabs: Vec<TabSlot>,
+    pub tab: usize,
     /// Where the groups are on screen (set while drawing).
     pub placed: crate::dock::Placed,
     /// A tab being dragged: view, where the press was, and whether it moved yet.
@@ -684,7 +692,9 @@ impl App {
             tree_view: crate::theme::config_get("file_view").and_then(|v| v.as_str().map(|s| s != "list")).unwrap_or(true),
             mode: Mode::Normal,
             editing: Editing::None,
-            dock: crate::dock::Dock::standard(),
+            dock: crate::dock::Dock::workspace(),
+            tabs: default_tabs(),
+            tab: 0,
             placed: Default::default(),
             tab_drag: None,
             drop_target: None,
@@ -2695,17 +2705,16 @@ impl App {
         if self.editor_focused() && self.mode == Mode::Normal && !self.editor_global_key(&k) {
             return self.editor_key(k);
         }
-        // Typing in the search fields: only Alt+1-9 / Alt+hjkl leave.
+        // Typing in the search fields: only Alt+1-9 (tabs), Alt+arrows and F12 leave.
+        let escape = alt && matches!(k.code, KeyCode::Char('1'..='9') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
         if self.focus == Pane::Search && self.search.field.is_some() && self.mode == Mode::Normal {
-            let escape = alt && matches!(k.code, KeyCode::Char('1'..='9' | 'h' | 'j' | 'k' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
             if !escape && !(ctrl && k.code == KeyCode::Char('c')) {
                 return self.search_key(k);
             }
         }
-        // Terminals get every key but Alt+1-9 and Alt+h/j/k/l / arrows,
-        // which move the focus out of them.
+        // Terminals get every key but Alt+1-9 (tabs), Alt+arrows (focus) and
+        // F12 (the agent drawer).
         if matches!(self.focus, Pane::Terminal | Pane::Agents) && self.mode == Mode::Normal {
-            let escape = alt && matches!(k.code, KeyCode::Char('1'..='9' | 'h' | 'j' | 'k' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
             if !escape {
                 return self.session_key(self.focus, k);
             }
@@ -2738,11 +2747,11 @@ impl App {
         // zellij-style global bindings (work even while typing)
         if alt {
             match k.code {
-                KeyCode::Char(c @ '1'..='9') => return self.goto_section(c as u8 - b'0'),
-                KeyCode::Char('h') | KeyCode::Left => return self.focus_dir('h'),
-                KeyCode::Char('l') | KeyCode::Right => return self.focus_dir('l'),
-                KeyCode::Char('j') | KeyCode::Down => return self.focus_dir('j'),
-                KeyCode::Char('k') | KeyCode::Up => return self.focus_dir('k'),
+                KeyCode::Char(c @ '1'..='9') => return self.goto_tab((c as u8 - b'1') as usize),
+                KeyCode::Left => return self.focus_dir('h'),
+                KeyCode::Right => return self.focus_dir('l'),
+                KeyCode::Down => return self.focus_dir('j'),
+                KeyCode::Up => return self.focus_dir('k'),
                 KeyCode::Char('=') | KeyCode::Char('+') => return self.grow(0.03),
                 KeyCode::Char('-') => return self.grow(-0.03),
                 KeyCode::Char('f') => return self.toggle_max(),
@@ -2792,7 +2801,7 @@ impl App {
         match k.code {
             KeyCode::Char('q') => self.quit(),
             KeyCode::Char('?') => self.open_help(),
-            KeyCode::Char(c @ '1'..='9') => self.goto_section(c as u8 - b'0'),
+            KeyCode::Char(c @ '1'..='9') => self.goto_tab((c as u8 - b'1') as usize),
             KeyCode::Char('m') | KeyCode::Char('.') | KeyCode::Menu => self.context_menu(),
             KeyCode::Char('v') if self.focus != Pane::Changes => self.toggle_tree_view(),
             KeyCode::Char('I') => self.icon_menu(self.areas.main.x + 2, self.areas.main.y + 1),
@@ -3499,25 +3508,6 @@ impl App {
         self.menu = Some(m);
     }
 
-    /// htop-style jump: the number of a view (see `View::number`) focuses it,
-    /// bringing it back if it was closed.
-    pub fn goto_section(&mut self, n: u8) {
-        self.editing = Editing::None;
-        match Pane::from_number(n) {
-            Some(Pane::Output) => self.show_output(),
-            Some(Pane::Search) => {
-                self.set_focus(Pane::Search);
-                self.search.field = Some(crate::explore::SField::Query);
-                self.search.query.end();
-            }
-            Some(p) => self.set_focus(p),
-            None => return,
-        }
-        if self.maximized.is_some() {
-            self.maximized = Some(self.focus);
-        }
-    }
-
     /// Open the context menu of whatever is selected in the focused pane.
     fn context_menu(&mut self) {
         match self.focus {
@@ -3939,12 +3929,6 @@ impl App {
                 self.save_columns();
             }
             Hit::Splitter(s) => self.drag = Some(s),
-            Hit::Section(n) if self.mode == Mode::Pane => {
-                if let Some(v) = Pane::from_number(n) {
-                    self.toggle_pane(v);
-                }
-            }
-            Hit::Section(n) => self.goto_section(n),
             Hit::RepoRow(i) => self.set_active(i),
             Hit::AddRepo => self.add_repo_dialog(),
             Hit::AskCommitMsg => self.ask_commit_message(),
@@ -4163,6 +4147,8 @@ impl App {
             Hit::Update => self.update_dialog(),
             Hit::Theme => self.open_settings(),
             Hit::Setting(_) | Hit::SettingsArea => {}
+            Hit::LTab(k) => self.goto_tab(k),
+            Hit::LTabNew => self.new_tab(),
             Hit::Bar(a) => self.bar_action(a),
             Hit::OutputBody => self.output_mouse(y, false, dbl),
             _ => {}
@@ -4182,14 +4168,14 @@ impl App {
         }
         let mx = x;
         let my = y + 1;
-        if self.pane_of(x, y) == Some(Pane::Agents) && !matches!(self.hit_at(x, y), Some(Hit::Tab(_)) | Some(Hit::Section(_))) {
+        if self.pane_of(x, y) == Some(Pane::Agents) && !matches!(self.hit_at(x, y), Some(Hit::Tab(_))) {
             return self.agent_menu(mx, my);
         }
         match self.hit_at(x, y) {
+            Some(Hit::LTab(k)) => self.tab_menu(k, mx, my),
             Some(Hit::AskCommitMsg) => self.commit_instructions_dialog(),
             Some(Hit::GraphHeader) | Some(Hit::Splitter(Split::Col(_))) => self.header_menu(mx, my),
             // The bottom bar and the pane borders: the View menu.
-            Some(Hit::Section(_)) => self.view_menu(mx, y.saturating_sub(13)),
             Some(Hit::Splitter(_)) => self.view_menu(mx, my),
             Some(Hit::RepoRow(i)) => {
                 self.set_active(i);
@@ -4247,8 +4233,59 @@ impl App {
 // Settings
 // ---------------------------------------------------------------------------
 
+/// A tab: its name, and while not shown, its layout, editor and focus.
+pub struct TabSlot {
+    pub name: String,
+    pub dock: Option<crate::dock::Dock>,
+    ed: Option<EdState>,
+    focus: Pane,
+}
+
+/// The editor of a tab not shown: its files and how it was opened.
+struct EdState {
+    ed_tabs: Vec<EdTab>,
+    ed_tab: usize,
+    browsing: bool,
+    back: Pane,
+    diff: DiffView,
+}
+
+impl Default for EdState {
+    fn default() -> Self {
+        EdState { ed_tabs: vec![], ed_tab: 0, browsing: false, back: Pane::Scm, diff: DiffView::default() }
+    }
+}
+
+/// The tabs of a first start.
+fn default_tabs() -> Vec<TabSlot> {
+    ["Workspace", "Changes", "Reviews"]
+        .into_iter()
+        .map(|n| TabSlot { name: n.into(), dock: Some(default_dock(n)), ed: None, focus: match n { "Workspace" => Pane::Agents, "Changes" => Pane::Scm, _ => Pane::Pulls } })
+        .collect()
+}
+
+/// The default layout of a tab, by its name.
+fn default_dock(name: &str) -> crate::dock::Dock {
+    match name {
+        "Workspace" => crate::dock::Dock::workspace(),
+        "Changes" => crate::dock::Dock::changes(),
+        "Reviews" => crate::dock::Dock::reviews(),
+        "Custom" => crate::dock::Dock::standard(),
+        _ => crate::dock::Dock::minimal(),
+    }
+}
+
 /// The rows of the Settings panel.
-pub const SETTINGS: [&str; 6] = ["Color theme", "File icons", "Coding agent", "Commit message rules", "External editor", "Check for updates"];
+pub const SETTINGS: [&str; 7] = ["Color theme", "File icons", "Coding agent", "Commit message rules", "External editor", "Check for updates", "Tabs"];
+
+/// Where the tab bar goes: top, bottom or left.
+pub fn tabs_position() -> &'static str {
+    match crate::theme::config_get("tabs_position").and_then(|v| v.as_str().map(str::to_string)).as_deref() {
+        Some("bottom") => "bottom",
+        Some("left") => "left",
+        _ => "top",
+    }
+}
 
 impl App {
     pub fn open_settings(&mut self) {
@@ -4269,6 +4306,7 @@ impl App {
             }
             4 => Self::external_editor(),
             5 => if matches!(crate::theme::config_get("check_updates"), Some(toml::Value::Boolean(false))) { "☐ off".into() } else { "☑ on".into() },
+            6 => format!("{}   (top · bottom · left)", tabs_position()),
             _ => String::new(),
         }
     }
@@ -4276,9 +4314,10 @@ impl App {
     /// What can stop a setting from working, shown under it.
     pub fn setting_warning(&self, i: usize) -> Option<String> {
         match i {
-            1 if matches!(crate::icons::style(), "seti" | "material" | "codicons") => {
-                Some("needs a Nerd Font in your terminal: squares or ? mean it is missing (nerdfonts.com)".into())
-            }
+            1 if matches!(crate::icons::style(), "seti" | "material" | "codicons") => match crate::fonts::detect() {
+                crate::fonts::Font::Plain(f) => Some(format!("{f} is not a Nerd Font: these icons show as squares (nerdfonts.com)")),
+                _ => None,
+            },
             2 => {
                 let a = self.configured_agent()?;
                 crate::sessions::resolve(&a.command).is_none().then(|| format!("{} is not on your PATH", a.name))
@@ -4326,6 +4365,14 @@ impl App {
             5 => {
                 let on = !matches!(crate::theme::config_get("check_updates"), Some(toml::Value::Boolean(false)));
                 crate::theme::config_set("check_updates", toml::Value::Boolean(!on));
+            }
+            6 => {
+                let next = match tabs_position() {
+                    "top" => "bottom",
+                    "bottom" => "left",
+                    _ => "top",
+                };
+                crate::theme::config_set("tabs_position", toml::Value::String(next.into()));
             }
             _ => {}
         }
@@ -5851,9 +5898,42 @@ impl App {
             // A first start: the standard layout has AGENTS already; closing it
             // later must stick.
             crate::theme::config_set("agents_docked", toml::Value::Boolean(true));
+            self.tabs = default_tabs();
+            self.tab = 0;
+            self.dock = self.tabs[0].dock.take().unwrap_or_else(crate::dock::Dock::workspace);
+            self.focus = Pane::Agents;
             return;
         };
+        // Tabs, each with its layout.
+        if let Some(list) = t.get("tabs").and_then(|v| v.as_array()) {
+            let mut tabs: Vec<TabSlot> = list
+                .iter()
+                .filter_map(|e| {
+                    let name = e.get("name")?.as_str()?.to_string();
+                    let mut dock = e.get("dock").and_then(crate::dock::Dock::from_toml).unwrap_or_else(crate::dock::Dock::minimal);
+                    dock.ensure_repos();
+                    let focus = e.get("focus").and_then(|f| f.as_str()).and_then(Pane::from_key).unwrap_or(Pane::Repos);
+                    Some(TabSlot { name, dock: Some(dock), ed: None, focus })
+                })
+                .collect();
+            if !tabs.is_empty() {
+                let k = (t.get("tab").and_then(|v| v.as_integer()).unwrap_or(0).max(0) as usize).min(tabs.len() - 1);
+                self.dock = tabs[k].dock.take().expect("dock");
+                self.focus = tabs[k].focus;
+                self.tabs = tabs;
+                self.tab = k;
+                if !self.visible(self.focus) {
+                    self.focus = self.first_view();
+                }
+                return;
+            }
+        }
+        // A layout from before tabs: keep it as a tab of its own, beside the new ones.
         if let Some(d) = t.get("dock").and_then(crate::dock::Dock::from_toml) {
+            self.tabs = default_tabs();
+            self.tabs.push(TabSlot { name: "Custom".into(), dock: None, ed: None, focus: Pane::Scm });
+            self.tab = self.tabs.len() - 1;
+            self.toast_long(format!("revisor has tabs now: Workspace, Changes, Reviews. Your layout is in Custom (Alt+{})", self.tabs.len()), 15);
             self.dock = d;
             // Layouts saved before the AGENTS view: give it its column, once.
             let docked = crate::theme::config_get("agents_docked").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -5863,6 +5943,8 @@ impl App {
             }
         }
         crate::theme::config_set("agents_docked", toml::Value::Boolean(true));
+        self.dock.ensure_repos();
+        self.save_layout();
         if !self.visible(self.focus) {
             // Start on a list, not in a view that takes typing (Search, Terminal).
             let order = [Pane::Scm, Pane::Graph, Pane::Repos, Pane::Explorer, Pane::Changes, Pane::Output, Pane::Search, Pane::Terminal, Pane::Agents];
@@ -5874,8 +5956,186 @@ impl App {
 
     fn save_layout(&self) {
         let mut t = toml::Table::new();
-        t.insert("dock".into(), self.dock.to_toml());
+        let tabs: Vec<toml::Value> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(k, s)| {
+                let mut e = toml::Table::new();
+                e.insert("name".into(), toml::Value::String(s.name.clone()));
+                let dock = if k == self.tab { Some(&self.dock) } else { s.dock.as_ref() };
+                if let Some(d) = dock {
+                    e.insert("dock".into(), d.to_toml());
+                }
+                let focus = if k == self.tab { self.focus } else { s.focus };
+                e.insert("focus".into(), toml::Value::String(focus.key().into()));
+                toml::Value::Table(e)
+            })
+            .collect();
+        t.insert("tabs".into(), toml::Value::Array(tabs));
+        t.insert("tab".into(), toml::Value::Integer(self.tab as i64));
         crate::theme::config_set("layout", toml::Value::Table(t));
+    }
+
+    /// The first view to focus in the tab shown: not the repositories when
+    /// there is anything else.
+    fn first_view(&self) -> Pane {
+        let shown = self.dock.shown_views();
+        shown.iter().copied().find(|v| *v != Pane::Repos).or(shown.first().copied()).unwrap_or(Pane::Repos)
+    }
+
+    /// Show tab `k`: its layout, its editor, its focus.
+    pub fn goto_tab(&mut self, k: usize) {
+        if k >= self.tabs.len() {
+            return;
+        }
+        if self.editing == Editing::Compose {
+            self.compose = None;
+        }
+        self.editing = Editing::None;
+        if k == self.tab {
+            return;
+        }
+        // Put this tab away: its layout, focus and the files of its editor
+        // (unsaved buffers are parked, so nothing is lost).
+        self.save_tab_pos();
+        self.park_editor();
+        let ed = EdState { ed_tabs: std::mem::take(&mut self.ed_tabs), ed_tab: self.ed_tab, browsing: self.browsing, back: self.editor_back, diff: std::mem::take(&mut self.diff) };
+        let next = self.tabs[k].dock.take().unwrap_or_else(crate::dock::Dock::minimal);
+        let cur = std::mem::replace(&mut self.dock, next);
+        let cur_tab = self.tab;
+        self.tabs[cur_tab].dock = Some(cur);
+        self.tabs[cur_tab].ed = Some(ed);
+        self.tabs[cur_tab].focus = self.focus;
+        self.tab = k;
+        self.maximized = None;
+        self.drop_target = None;
+        // Its editor comes back on the file it showed.
+        let ed = self.tabs[k].ed.take().unwrap_or_default();
+        self.ed_tabs = ed.ed_tabs;
+        self.ed_tab = 0;
+        self.browsing = ed.browsing;
+        self.editor_back = ed.back;
+        self.diff = ed.diff;
+        if !self.ed_tabs.is_empty() {
+            self.switch_tab(ed.ed_tab.min(self.ed_tabs.len() - 1));
+        }
+        let f = self.tabs[k].focus;
+        self.focus = if self.visible(f) { f } else { self.first_view() };
+        self.save_layout();
+    }
+
+    /// The tab whose layout holds `p`, other than the one shown.
+    fn tab_with(&self, p: Pane) -> Option<usize> {
+        self.tabs.iter().enumerate().find(|(k, s)| *k != self.tab && s.dock.as_ref().is_some_and(|d| d.has(p))).map(|(k, _)| k)
+    }
+
+    pub fn new_tab(&mut self) {
+        let n = self.tabs.len() + 1;
+        let d = Dialog::new("New tab", "It starts with the repositories and an editor: add views from its menu or by dragging.").text("Name", &format!("Tab {n}"), "").ok("Create", |app, d| {
+            let name = d.get_text(0).trim().to_string();
+            let name = if name.is_empty() { format!("Tab {}", app.tabs.len() + 1) } else { name };
+            app.tabs.push(TabSlot { name, dock: Some(crate::dock::Dock::minimal()), ed: None, focus: Pane::Changes });
+            app.goto_tab(app.tabs.len() - 1);
+        });
+        self.dialog = Some(d);
+    }
+
+    /// Right-click on a tab.
+    pub fn tab_menu(&mut self, k: usize, x: u16, y: u16) {
+        let mut items = vec![
+            item("Add View…", move |app| {
+                app.goto_tab(k);
+                app.add_view_menu(x, y + 1);
+            }),
+            item("Rename…", move |app| {
+                let cur = app.tabs.get(k).map(|t| t.name.clone()).unwrap_or_default();
+                app.dialog = Some(Dialog::new("Rename tab", "").text("Name", &cur, "").ok("Rename", move |app, d| {
+                    let name = d.get_text(0).trim().to_string();
+                    if let (false, Some(t)) = (name.is_empty(), app.tabs.get_mut(k)) {
+                        t.name = name;
+                        app.save_layout();
+                    }
+                }));
+            }),
+            item("Reset Layout…", move |app| {
+                app.goto_tab(k);
+                app.ask_reset_layout();
+            }),
+        ];
+        if k > 0 {
+            items.push(item("Move Left", move |app| app.move_tab(k, k - 1)));
+        }
+        if k + 1 < self.tabs.len() {
+            items.push(item("Move Right", move |app| app.move_tab(k, k + 1)));
+        }
+        if self.tabs.len() > 1 {
+            items.push(MenuItem::sep());
+            items.push(item("Close Tab", move |app| app.close_layout_tab(k)));
+        }
+        items.push(MenuItem::sep());
+        items.push(item("New Tab…", |app| app.new_tab()));
+        let title = self.tabs.get(k).map(|t| t.name.clone()).unwrap_or_default();
+        self.menu = Some(Menu::new(x, y, items).titled(title));
+    }
+
+    /// Views to add to the tab shown (those it does not have).
+    pub fn add_view_menu(&mut self, x: u16, y: u16) {
+        let items: Vec<MenuItem> = crate::dock::VIEWS
+            .iter()
+            .filter(|v| !self.dock.has(**v))
+            .map(|v| {
+                let v = *v;
+                let t = v.title();
+                item(format!("{}{}", &t[..1], t[1..].to_lowercase()), move |app| {
+                    app.reveal_here(v);
+                    app.set_focus(v);
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            return self.toast("This tab has every view", false);
+        }
+        self.menu = Some(Menu::new(x, y, items).titled("Add View"));
+    }
+
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() {
+            return;
+        }
+        let t = self.tabs.remove(from);
+        self.tabs.insert(to, t);
+        if self.tab == from {
+            self.tab = to;
+        } else if self.tab == to {
+            self.tab = from;
+        }
+        self.save_layout();
+    }
+
+    fn close_layout_tab(&mut self, k: usize) {
+        if self.tabs.len() < 2 || k >= self.tabs.len() {
+            return;
+        }
+        if k == self.tab {
+            self.goto_tab(if k == 0 { 1 } else { k - 1 });
+        }
+        // Unsaved buffers of its editor are parked already; its tabs go.
+        self.tabs.remove(k);
+        if self.tab > k {
+            self.tab -= 1;
+        }
+        self.save_layout();
+    }
+
+    /// Put a view in the tab shown, whatever the other tabs hold.
+    fn reveal_here(&mut self, p: Pane) {
+        if self.visible(p) {
+            return;
+        }
+        let near = self.focused_group();
+        self.dock.open(p, near);
+        self.save_layout();
     }
 
     fn focused_group(&self) -> Option<u32> {
@@ -5886,6 +6146,16 @@ impl App {
     pub fn reveal(&mut self, p: Pane) {
         if self.visible(p) {
             return;
+        }
+        // A view of another tab: go there (the editor, the repositories and
+        // the output belong to every tab).
+        if !self.dock.has(p) && !matches!(p, Pane::Changes | Pane::Repos | Pane::Output) {
+            if let Some(k) = self.tab_with(p) {
+                self.goto_tab(k);
+                if self.visible(p) {
+                    return;
+                }
+            }
         }
         let near = self.focused_group();
         let had = self.dock.has(p);
@@ -5907,6 +6177,9 @@ impl App {
 
     /// Close a view (the × of its group). The last view stays.
     pub fn close_view(&mut self, p: Pane) {
+        if p == Pane::Repos {
+            return self.toast("The repositories stay in every tab (fold them with _)", false);
+        }
         if !self.dock.close(p) {
             return self.toast("At least one view stays open", false);
         }
@@ -5944,8 +6217,17 @@ impl App {
         self.save_layout();
     }
 
+    /// Resetting throws a layout away: ask first.
+    fn ask_reset_layout(&mut self) {
+        let name = self.tabs[self.tab].name.clone();
+        let d = Dialog::new("Reset Layout", format!("Put the '{name}' tab back to its default layout? Your arrangement of this tab is lost."))
+            .danger()
+            .ok("Reset", |app, _| app.reset_layout());
+        self.dialog = Some(d);
+    }
+
     fn reset_layout(&mut self) {
-        self.dock = crate::dock::Dock::standard();
+        self.dock = default_dock(&self.tabs[self.tab].name);
         self.maximized = None;
         if !self.visible(self.focus) {
             self.focus = Pane::Scm;
@@ -6009,15 +6291,14 @@ impl App {
     /// Pane mode (Ctrl+p): every key acts on the layout, like zellij.
     fn pane_key(&mut self, k: KeyEvent) {
         match k.code {
-            KeyCode::Char(c @ '1'..='9') => {
-                if let Some(v) = Pane::from_number(c as u8 - b'0') {
-                    self.toggle_pane(v);
-                }
+            KeyCode::Char('a') => {
+                self.mode = Mode::Normal;
+                let (x, y) = (self.areas.main.x + 2, self.areas.main.y + 1);
+                self.add_view_menu(x, y);
             }
             KeyCode::Char('s') => self.toggle_sidebar(),
             KeyCode::Char('x') => self.close_view(self.focus),
             KeyCode::Char('z') | KeyCode::Char('f') => self.toggle_max(),
-            KeyCode::Char('r') => self.reset_layout(),
             KeyCode::Char('h') | KeyCode::Left => self.focus_dir('h'),
             KeyCode::Char('l') | KeyCode::Right => self.focus_dir('l'),
             KeyCode::Char('j') | KeyCode::Down => self.focus_dir('j'),
@@ -6078,7 +6359,6 @@ impl App {
             }
             BarAct::SideBar => self.toggle_sidebar(),
             BarAct::Zoom => self.toggle_max(),
-            BarAct::ResetLayout => self.reset_layout(),
             BarAct::Close => self.close_view(self.focus),
         }
     }
@@ -6095,12 +6375,12 @@ impl App {
             let has = self.dock.has(v);
             let title = v.title();
             let label = format!("{}{}", &title[..1], title[1..].to_lowercase());
-            items.push(MenuItem { checked: Some(has), hint: v.number().map(|n| n.to_string()).unwrap_or_default(), ..item(label, move |app| app.toggle_pane(v)) });
+            items.push(MenuItem { checked: Some(has), ..item(label, move |app| app.toggle_pane(v)) });
         }
         items.push(MenuItem::sep());
         items.push(MenuItem { hint: "Ctrl+B".into(), ..item("Toggle Side Bar", |app| app.toggle_sidebar()) });
         items.push(MenuItem { hint: "z".into(), ..item("Zoom the Focused View", |app| app.toggle_max()) });
-        items.push(item("Reset Layout", |app| app.reset_layout()));
+        items.push(item("Reset Layout…", |app| app.ask_reset_layout()));
         items.push(MenuItem::sep());
         items.push(MenuItem { hint: ",".into(), ..item("Settings…", |app| app.open_settings()) });
         self.menu = Some(Menu::new(x, y, items).titled("View · drag a tab to move it"));
@@ -6667,11 +6947,8 @@ impl App {
         match k.code {
             KeyCode::Esc => self.inline_act(IAct::Cancel),
             KeyCode::Enter if !alt && !k.modifiers.contains(KeyModifiers::SHIFT) => self.compose_send(),
-            // Alt+1-9 still go to the views; the text waits.
-            KeyCode::Char(c @ '1'..='9') if alt => {
-                self.editing = Editing::None;
-                self.goto_section(c as u8 - b'0');
-            }
+            // Alt+1-9 still go to the tabs; the text waits.
+            KeyCode::Char(c @ '1'..='9') if alt => self.goto_tab((c as u8 - b'1') as usize),
             _ => {
                 if let Some(c) = self.compose.as_mut() {
                     c.edit.handle_key(&k);

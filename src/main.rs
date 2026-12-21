@@ -4,6 +4,7 @@ mod app;
 mod dock;
 mod editor;
 mod explore;
+mod fonts;
 mod forge;
 mod pulls;
 mod git;

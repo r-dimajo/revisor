@@ -151,14 +151,11 @@ fn draw_collapsed(app: &mut App, buf: &mut Buffer, r: Rect, g: &crate::dock::Gro
             if room < 6 {
                 break;
             }
-            let num = format!(" {} ", v.badge());
             let name = format!(" {} ", v.title());
-            let w = ((num.width() + 1 + name.width()) as u16).min(room);
+            let w = (name.width() as u16).min(room);
             let tr = Rect { x, y, width: w, height: 1 };
             let st = name_st(app, tr);
-            let nx = x + put(buf, x, y, w, &num, st.add_modifier(Modifier::BOLD));
-            let nx = nx + put(buf, nx, y, 1, "·", fg(th.dim));
-            put(buf, nx, y, (x + w).saturating_sub(nx), &name, st);
+            put(buf, x, y, w, &name, st);
             app.hits.push((tr, Hit::Expand(g.id, Some(*v))));
             x += w;
         }
@@ -176,19 +173,94 @@ fn draw_collapsed(app: &mut App, buf: &mut Buffer, r: Rect, g: &crate::dock::Gro
             if y >= inner.bottom() {
                 break;
             }
-            // Its number, a divider, then its name downwards.
-            let text: Vec<String> = [v.badge(), "·".to_string()].into_iter().chain(v.title().chars().map(|c| if c == ' ' { " ".to_string() } else { c.to_string() })).collect();
+            // Its name, downwards.
+            let text: Vec<String> = v.title().chars().map(|c| c.to_string()).collect();
             let n = (text.len() as u16).min(inner.bottom().saturating_sub(y));
             let tr = Rect { x: r.x, y, width: r.width, height: n };
             let st = name_st(app, tr);
             for (k, ch) in text.iter().take(n as usize).enumerate() {
-                let s = match k { 0 => st.add_modifier(Modifier::BOLD), 1 => fg(th.dim), _ => st };
-                put(buf, x, y + k as u16, 1, ch, s);
+                put(buf, x, y + k as u16, 1, ch, st);
             }
             app.hits.push((tr, Hit::Expand(g.id, Some(*v))));
             y += n + 1;
         }
     }
+}
+
+/// A tab's badge: changed files for a tab with Source Control, open requests
+/// for one with Pull Requests (of the active repository).
+fn tab_badge(app: &App, k: usize) -> Option<usize> {
+    let dock = if k == app.tab { Some(&app.dock) } else { app.tabs.get(k).and_then(|t| t.dock.as_ref()) }?;
+    let r = app.repo()?;
+    if dock.has(Pane::Scm) {
+        let n = r.status.as_ref().map(|s| s.staged.len() + s.unstaged.len() + s.conflicts.len()).unwrap_or(0);
+        return (n > 0).then_some(n);
+    }
+    if dock.has(Pane::Pulls) {
+        let n = app.pulls.get(&r.id).map(|p| p.list.len()).unwrap_or(0);
+        return (n > 0).then_some(n);
+    }
+    None
+}
+
+/// The tabs (Alt+1-9), a + for a new one, and Settings at the end.
+fn draw_tabbar(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
+    if r.area() == 0 {
+        return;
+    }
+    let vertical = r.height > 1;
+    fill(buf, r, Style::new().bg(th.popup_bg).fg(th.fg));
+    let drawer = " ⚙ Settings ";
+    let dw = drawer.width() as u16;
+    let mut x = r.x;
+    let mut y = r.y;
+    for k in 0..app.tabs.len() {
+        let name = app.tabs[k].name.clone();
+        let badge = tab_badge(app, k).map(|n| format!(" ●{n}")).unwrap_or_default();
+        let label = format!(" {} {name}{badge} ", k + 1);
+        let w = if vertical { r.width } else { (label.width() as u16).min(r.right().saturating_sub(x + dw + 4)) };
+        if w < 4 || (vertical && y >= r.bottom().saturating_sub(3)) {
+            break;
+        }
+        let tr = Rect { x, y, width: w, height: 1 };
+        let on = k == app.tab;
+        let st = if on {
+            Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD)
+        } else if hovered(app, tr) {
+            Style::new().fg(th.fg).bg(th.hover)
+        } else {
+            Style::new().fg(th.dim).bg(th.popup_bg)
+        };
+        fill(buf, tr, st);
+        put_trunc(buf, x, y, w, &label, st);
+        if !badge.is_empty() && !on {
+            let bx = x + (format!(" {} {name}", k + 1).width() as u16) + 1;
+            put_trunc(buf, bx, y, (x + w).saturating_sub(bx), &badge[1..], Style::new().fg(th.accent).bg(st.bg.unwrap_or(th.popup_bg)));
+        }
+        app.hits.push((tr, Hit::LTab(k)));
+        if vertical {
+            y += 1;
+        } else {
+            x += w;
+            x += put(buf, x, y, 1, "│", fg(th.border));
+        }
+    }
+    let plus = " + ";
+    let pr = if vertical { Rect { x: r.x, y, width: r.width, height: 1 } } else { Rect { x, y, width: 3, height: 1 } };
+    let pst = if hovered(app, pr) { Style::new().fg(th.fg).bg(th.hover) } else { fg(th.dim) };
+    put_trunc(buf, pr.x, pr.y, pr.width, if vertical { " + New tab" } else { plus }, pst);
+    app.hits.push((pr, Hit::LTabNew));
+    let dr = if vertical { Rect { x: r.x, y: r.bottom() - 1, width: r.width, height: 1 } } else { Rect { x: r.right().saturating_sub(dw), y: r.y, width: dw, height: 1 } };
+    let dst = if app.settings.is_some() {
+        Style::new().fg(th.on_accent).bg(th.accent)
+    } else if hovered(app, dr) {
+        Style::new().fg(th.fg).bg(th.hover)
+    } else {
+        Style::new().fg(th.dim).bg(th.sel_dim)
+    };
+    fill(buf, dr, dst);
+    put_trunc(buf, dr.x, dr.y, dr.width, drawer, dst);
+    app.hits.push((dr, Hit::Theme));
 }
 
 /// Frame of a group with its tabs on the top border ("1 REPOSITORIES", or
@@ -204,12 +276,12 @@ fn group_frame(app: &mut App, buf: &mut Buffer, r: Rect, tabs: &[Pane], active: 
         let base = match level {
             0 => v.title().to_string(),
             1 => v.short().to_uppercase(),
-            _ => String::new(),
+            _ => v.short().chars().take(3).collect::<String>().to_uppercase(),
         };
         if v == Pane::Output && errs > 0 && level < 2 { format!("{base} ✗{errs}") } else { base }
     };
     let room = r.width.saturating_sub(10);
-    let width_at = |level: u8| -> u16 { tabs.iter().map(|v| 3 + label(*v, level).width() as u16 + if level < 2 { 2 } else { 0 }).sum() };
+    let width_at = |level: u8| -> u16 { tabs.iter().map(|v| label(*v, level).width() as u16 + 3).sum() };
     let level = (0..3).find(|l| width_at(*l) <= room || *l == 2).unwrap_or(2);
     for v in tabs {
         let v = *v;
@@ -218,8 +290,6 @@ fn group_frame(app: &mut App, buf: &mut Buffer, r: Rect, tabs: &[Pane], active: 
             break;
         }
         let sx = x;
-        let nst = if is_active && focused { Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(th.fg).bg(th.sel_dim).add_modifier(Modifier::BOLD) };
-        x += put(buf, x, y, 3, &format!(" {} ", v.badge()), nst);
         let l = label(v, if is_active && level == 2 { 1 } else { level });
         if !l.is_empty() {
             let w = l.width() as u16 + 2;
@@ -345,7 +415,23 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
 
 fn compute_areas(app: &mut App, area: Rect) -> Areas {
     let mut a = Areas::default();
-    let main = Rect { height: area.height.saturating_sub(1), ..area };
+    let mut main = Rect { height: area.height.saturating_sub(1), ..area };
+    // The tab bar: a row on top or at the bottom, or a column on the left.
+    match crate::app::tabs_position() {
+        "left" => {
+            let w = (app.tabs.iter().map(|t| t.name.width()).max().unwrap_or(8) as u16 + 9).clamp(14, 26).min(main.width / 4);
+            a.tabbar = Rect { width: w, ..main };
+            main = Rect { x: main.x + w, width: main.width - w, ..main };
+        }
+        "bottom" => {
+            a.tabbar = Rect { y: main.bottom().saturating_sub(1), height: 1, ..main };
+            main.height = main.height.saturating_sub(1);
+        }
+        _ => {
+            a.tabbar = Rect { height: 1, ..main };
+            main = Rect { y: main.y + 1, height: main.height.saturating_sub(1), ..main };
+        }
+    }
     a.main = main;
     a.status = Rect { y: area.bottom().saturating_sub(1), height: 1, ..area };
     app.placed = match app.maximized.and_then(|m| app.dock.group_of(m).map(|g| g.id)) {
@@ -364,6 +450,54 @@ fn compute_areas(app: &mut App, area: Rect) -> Areas {
     a.graph = a.of(Pane::Graph);
     a.diff = a.of(Pane::Changes);
     a
+}
+
+/// The most useful keys of the focused view, on its bottom border.
+fn pane_keys(app: &App) -> Vec<(&'static str, &'static str)> {
+    match app.focus {
+        Pane::Repos => vec![("[ ]", "repo"), ("f", "fetch"), ("p", "pull"), ("P", "push"), ("S", "sync")],
+        Pane::Scm => vec![("Space", "stage"), ("Ctrl+Enter", "commit"), ("i", "message"), ("d", "discard"), ("Enter", "open")],
+        Pane::Graph => vec![("Enter", "details"), ("o", "checkout"), ("b", "branch"), ("t", "tag"), ("/", "find")],
+        Pane::Changes if app.show_editor() && app.editor.as_ref().is_some_and(|e| !e.readonly()) => {
+            vec![("Ctrl+S", "save"), ("Alt+N", "next change"), ("Alt+S", "stage"), ("Alt+R", "revert"), ("Ctrl+F", "find"), ("Ctrl+W", "close")]
+        }
+        Pane::Changes if app.show_editor() => vec![("e", "edit"), ("Alt+N", "next change"), ("Alt+X", "patch"), ("Ctrl+F", "find"), ("Ctrl+W", "close")],
+        Pane::Changes => vec![("e", "edit"), ("{ }", "hunk"), ("Alt+X", "file view")],
+        Pane::Pulls => vec![("Enter", "open"), ("c", "comment"), ("a", "reply"), ("x", "resolve"), ("m", "approve"), ("Esc", "back")],
+        Pane::Explorer => vec![("Enter", "open"), ("w", "scope"), ("/", "search"), ("right-click", "new, rename…")],
+        Pane::Search => vec![("Alt+C", "case"), ("Alt+W", "word"), ("Alt+R", "regex"), ("Tab", "files to include")],
+        Pane::Terminal => vec![("Alt+N", "new shell"), ("Alt+W", "close"), ("Alt+, Alt+.", "switch"), ("Alt+arrows", "leave")],
+        Pane::Agents => vec![("Ctrl+click", "open file:line"), ("Alt+A", "comment lines for it"), ("Alt+arrows", "leave")],
+        Pane::Output => vec![("y", "copy"), ("m", "menu")],
+    }
+}
+
+fn draw_pane_keys(app: &App, buf: &mut Buffer, th: &Theme) {
+    if app.mode != Mode::Normal || app.editing == Editing::Compose {
+        return;
+    }
+    let r = app.areas.views[app.focus.index()];
+    if r.height < 4 || r.width < 20 {
+        return;
+    }
+    let y = r.bottom() - 1;
+    let room = r.width.saturating_sub(4);
+    let mut used = 0u16;
+    let mut parts: Vec<(&str, &str)> = vec![];
+    for (k, l) in pane_keys(app) {
+        let w = (k.width() + l.width() + 4) as u16;
+        if used + w > room {
+            break;
+        }
+        used += w;
+        parts.push((k, l));
+    }
+    let mut x = r.x + 2;
+    for (k, l) in parts {
+        x += put(buf, x, y, k.width() as u16 + 1, &format!(" {k}"), fg(th.dim).add_modifier(Modifier::BOLD));
+        x += put(buf, x, y, l.width() as u16 + 2, &format!(" {l} "), fg(th.faint));
+        x += 1;
+    }
 }
 
 /// Color the frame line characters in `r` (not text drawn over the frame).
@@ -449,6 +583,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
     }
+    draw_pane_keys(app, buf, &th);
     // A tab being dragged: show where it would land.
     if let (Some((v, _, _, true)), Some((to, r))) = (app.tab_drag, app.drop_target) {
         let tint = theme::blend(th.accent, th.bg, 0.75);
@@ -469,6 +604,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         put(buf, r.x + r.width.saturating_sub(lw) / 2, r.y + r.height / 2, lw, &label, Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD));
     }
     draw_status(app, buf, a.status, &th);
+    draw_tabbar(app, buf, a.tabbar, &th);
     app.bars = BARS.with(|b| std::mem::take(&mut *b.borrow_mut()));
     if app.help {
         draw_help(app, buf, area, &th);
@@ -2814,32 +2950,6 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let mut x = r.x;
     x += put(buf, x, r.y, r.width, mode, Style::new().fg(th.bg).bg(mc).add_modifier(Modifier::BOLD));
     x += 1;
-    // htop-style strip: every view by number; pressing it jumps there.
-    let views = crate::dock::VIEWS;
-    let per = if r.width > 145 { 9 } else { 4 };
-    if r.width > 75 {
-        // Numbers work as they are in lists; Alt+number works everywhere, even
-        // while typing, so the bar says so.
-        x += put(buf, x, r.y, 5, "Alt+", fg(th.dim));
-        for v in views {
-            let sx = x;
-            let Some(n) = v.number() else { continue };
-            x += put(buf, x, r.y, 2, &format!("{n} "), bold(th.fg));
-            let st = if v == app.focus {
-                Style::new().fg(th.on_accent).bg(th.accent).add_modifier(Modifier::BOLD)
-            } else if !app.dock.has(v) {
-                // Closed: pressing the number brings it back.
-                Style::new().fg(th.faint).bg(th.sel_dim)
-            } else {
-                Style::new().fg(th.fg).bg(th.sel_dim)
-            };
-            let label: String = v.short().chars().take(per as usize - 1).collect();
-            x += put(buf, x, r.y, per, &format!("{label:<w$}", w = per as usize - 1), st);
-            app.hits.push((Rect { x: sx, y: r.y, width: x - sx, height: 1 }, Hit::Section(n)));
-            x += 1;
-        }
-        x += 1;
-    }
     // Like zellij: in normal mode only the modes and a few entries; a mode
     // shows its own keys. Pane actions live in the menu (m / F9), all keys in F1.
     use crate::app::BarAct as B;
@@ -2847,13 +2957,12 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let mut hints: Vec<(&str, &str, Option<B>)> = vec![];
     match (app.mode, app.editing) {
         (Mode::Pane, _) => hints.extend([
-            ("1-9", "Show/Hide", None),
+            ("a", "Add view", None),
             ("HJKL", "Move view", None),
             ("x", "Close", Some(B::Close)),
             ("s", "Side bar", Some(B::SideBar)),
             ("z", "Zoom", Some(B::Zoom)),
             ("hjkl", "Focus", None),
-            ("r", "Reset", Some(B::ResetLayout)),
             ("Esc", "Done", Some(B::Done)),
         ]),
         (Mode::Resize, _) if app.focus == Pane::Graph => hints.extend([("hjkl", "Border", None), ("+ -", "Grow", None), ("c", COL_NAMES[app.col_target], None), ("< >", "Width", None), ("Esc", "Done", Some(B::Done))]),
@@ -2874,14 +2983,6 @@ fn draw_status(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
             hints.extend([("F1", "Help", Some(B::Help)), ("q", "Quit", Some(B::Quit))]);
         }
     }
-    // Settings, always at the right: themes, icons, agent… without a key to know.
-    let tname = " ⚙ Settings ".to_string();
-    let tw = (tname.width() as u16).min(r.width / 4);
-    let trect = Rect { x: r.right().saturating_sub(tw), y: r.y, width: tw, height: 1 };
-    let tst = if hovered(app, trect) { Style::new().fg(th.on_accent).bg(th.accent) } else { Style::new().fg(th.dim).bg(th.sel_dim) };
-    put_trunc(buf, trect.x, r.y, tw, &tname, tst);
-    app.hits.push((trect, Hit::Theme));
-    let r = Rect { width: r.width.saturating_sub(tw + 1), ..r };
     // Right side first so hints get truncated, not the message.
     let mut right_w = 0;
     let msg: Option<(String, Style)> = if let Some(t) = &app.toast {
@@ -3163,10 +3264,11 @@ fn draw_settings(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
 fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
     let sections: &[(&str, &[(&str, &str)])] = &[
         ("Global", &[
-            ("1-9  (Alt+1-9 anywhere)", "Jump: Repos Source Graph Editor PRs Files Search Terminal Agents"),
+            ("1-9  (Alt+1-9 anywhere)", "Go to tab 1-9 (Workspace, Changes, Reviews…)"),
+            ("click + · right-click a tab", "New tab · add a view, rename, reset, move, close"),
             ("Tab / Shift+Tab", "Cycle pane focus"),
-            ("Alt+h/j/k/l, Alt+arrows", "Move focus (zellij style)"),
-            ("Ctrl+p", "Pane mode: show/hide/move views, side bar, zoom"),
+            ("Alt+arrows", "Move focus between panes (zellij style)"),
+            ("Ctrl+p", "Pane mode: add/move/close views, side bar, zoom"),
             ("Ctrl+b", "Show / hide the side bar (Repos + Source)"),
             ("Ctrl+n", "Resize mode: hjkl/arrows move borders, +/- grow"),
             ("Alt+= / Alt+-", "Grow / shrink focused pane"),
@@ -3176,7 +3278,7 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("R", "Refresh everything"),
             ("i", "Write commit message"),
             ("O", "Git OUTPUT panel (every git command, errors)"),
-            (",  or ⚙ Settings (status bar)", "Settings: theme, icons, agent, editor, updates"),
+            (",  or ⚙ Settings (tab bar)", "Settings: theme, icons, agent, editor, tabs, updates"),
             ("T / I", "Color theme / file icon theme (live preview)"),
             ("U", "Check for updates / update revisor"),
             ("v", "File lists: tree or list"),
@@ -3225,14 +3327,14 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
             ("/  n  N", "Find, next, previous"),
             ("double-click label", "Checkout branch"),
         ]),
-        ("Editor (4), patch view", &[("e / Enter", "Edit the file at this line"), ("j/k  { }", "Scroll / previous, next hunk")]),
+        ("Editor, patch view", &[("e / Enter", "Edit the file at this line"), ("j/k  { }", "Scroll / previous, next hunk")]),
         ("Pull Requests", &[("Enter", "Open a request · a file's diff · fold a thread"), ("Space", "Mark the file reviewed"), ("a / x", "Reply in the thread · resolve or reopen it"), ("c", "Comment on the request"), ("m", "Menu: approve, request changes, open in browser"), ("Esc", "Back to the list"), ("Alt+M in a file", "New thread under the selected lines, written in place"), ("click a thread in a file", "Fold or unfold it; Reply / Resolve under it")]),
         ("Output", &[("drag / double-click", "Select lines / a command and its output (copies)"), ("y, Ctrl+c", "Copy the selection"), ("m", "Menu: copy last command, copy all, background, clear")]),
-        ("Files (6)", &[("w", "Whole workspace / active repository"), ("right-click", "New, cut/copy/paste, rename, delete, copy path"), ("Enter / Space", "Open the file (Enter focuses it) or a folder"), ("h / l", "Close / open folder"), (".  -", "Reveal the open file / close all folders"), ("/", "Search")]),
-        ("Search (7)", &[("type", "Search as you type in every repository"), ("Alt+C / W / R / A", "Match case / whole word / regex / all repos"), ("Tab", "Files to include (*.rs, src/**, !*.md)"), ("↓ Enter, n N", "Results, open / next, previous match"), ("v  -", "Tree or list / collapse or expand all")]),
+        ("Files", &[("w", "Whole workspace / active repository"), ("right-click", "New, cut/copy/paste, rename, delete, copy path"), ("Enter / Space", "Open the file (Enter focuses it) or a folder"), ("h / l", "Close / open folder"), (".  -", "Reveal the open file / close all folders"), ("/", "Search")]),
+        ("Search", &[("type", "Search as you type in every repository"), ("Alt+C / W / R / A", "Match case / whole word / regex / all repos"), ("Tab", "Files to include (*.rs, src/**, !*.md)"), ("↓ Enter, n N", "Results, open / next, previous match"), ("v  -", "Tree or list / collapse or expand all")]),
         ("Editor tabs", &[("Ctrl+PgUp/PgDn, Alt+, Alt+.", "Previous / next file"), ("Ctrl+W, click ×", "Close the file"), ("italic tab", "Preview: the next file opened replaces it; edit it or double-click to keep it")]),
-        ("Terminal (8) · Agents (9)", &[("keys go to the program", "Alt+1-9 or Alt+hjkl leave it"), ("Alt+N  Alt+W", "Terminal: new shell / close it"), ("Alt+,  Alt+.", "Terminal: previous / next shell"), ("Ctrl+click", "Open a file:line or URL from the output"), ("Alt+A in the Editor", "Comment the selected lines for the agent"), ("right-click Agents", "Restart / change the agent, connect it to revisor (MCP)"), ("✦ Generate on the commit box", "The agent writes the commit message (right-click: its rules)"), ("Shift+PgUp/PgDn, wheel", "Scroll back")]),
-        ("Pane (Ctrl+p)", &[("1-9  x", "Show / hide a view / close the focused one"), ("HJKL", "Move the focused view to that side"), ("s  z  r", "Side bar / zoom / reset layout"), ("hjkl", "Move focus")]),
+        ("Terminal · Agents", &[("keys go to the program", "Alt+1-9 and Alt+arrows leave it"), ("Alt+N  Alt+W", "Terminal: new shell / close it"), ("Alt+,  Alt+.", "Terminal: previous / next shell"), ("Ctrl+click", "Open a file:line or URL from the output"), ("Alt+A in the Editor", "Comment the selected lines for the agent"), ("right-click Agents", "Restart / change the agent, connect it to revisor (MCP)"), ("✦ Generate on the commit box", "The agent writes the commit message (right-click: its rules)"), ("Shift+PgUp/PgDn, wheel", "Scroll back")]),
+        ("Pane (Ctrl+p)", &[("a  x", "Add a view / close the focused one"), ("HJKL", "Move the focused view to that side"), ("s  z", "Side bar / zoom"), ("hjkl", "Move focus")]),
         ("Resize (Ctrl+n)", &[("hjkl / arrows, + -", "Move borders, grow / shrink pane"), ("c  < >  0", "Graph column: pick, narrow / widen, reset")]),
         ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag a tab", "Move a view: onto tabs, a side, or a screen edge"), ("_ on a border", "Fold the group in place (click it to open)"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll (Shift/Alt+wheel: a page)"), ("drag a scrollbar", "Scroll fast to any point")]),
     ];

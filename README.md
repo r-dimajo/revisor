@@ -2,7 +2,7 @@
 
 **From prompt to merge request, in one terminal, across all your repositories.**
 
-![revisor: repositories, files, a terminal and a diff side by side; a change marked reviewed, a search, a pull request thread answered and resolved under its line, then a new theme from Settings](docs/demo.gif)
+![revisor: an agent asked for a change in the Workspace tab, its diff staged and committed in the Changes tab, a pull request thread answered under its line in the Reviews tab, then a new theme from Settings](docs/demo.gif)
 
 With coding agents you no longer need an IDE with a thousand features: the agent writes
 the code. What you need is everything around it. **Telling it what to do, checking what
@@ -29,8 +29,10 @@ review on the pull request. One small binary, every repository of your workspace
   lines you selected. Approve or request changes.
 - **Files, Search and Terminal.** The whole workspace: the repositories and the files
   beside them, `git grep` across all of it, as many shells as you like.
-- **Your layout.** Drag views anywhere, stack, fold or close them. 23 themes, file
-  icons and the rest in Settings (`,` or ⚙ in the status bar).
+- **Tabs, your layout.** Three tabs to start: Workspace, Changes and Reviews, each with
+  only what it needs and `Alt+1`–`3` away. Add tabs and views, drag views anywhere,
+  stack, fold or close them; the focused view shows its keys on its border. 23 themes,
+  file icons and the rest in Settings (`,` or ⚙ on the tab bar).
 
 ## Lightweight
 
