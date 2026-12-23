@@ -15,9 +15,9 @@ use crate::tree::{self, FRow};
 /// The "repository" of files outside every repository of the workspace.
 pub const WORKSPACE: u64 = u64::MAX;
 
-/// Folders never listed outside repositories: tools' caches and dependencies.
+/// Folders never searched outside repositories: tools' caches and dependencies.
 const SKIP_DIRS: [&str; 12] = [".git", "node_modules", "target", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".gradle", ".cache", ".DS_Store"];
-/// At most this many files outside repositories are listed.
+/// At most this many files outside repositories are searched.
 const MAX_LOOSE: usize = 20_000;
 
 /// Where a repository sits in the workspace tree: its folder relative to the
@@ -28,8 +28,15 @@ pub struct Mount {
     pub repo: u64,
 }
 
-/// The workspace tree: workspace-relative paths, and the repositories in it.
-pub type Listing = (Vec<String>, Vec<Mount>);
+/// The workspace tree as far as it is open: workspace-relative paths, and the
+/// repositories in it.
+#[derive(Default)]
+pub struct Listing {
+    pub files: Vec<String>,
+    /// Every folder seen, closed and empty ones too.
+    pub dirs: Vec<String>,
+    pub mounts: Vec<Mount>,
+}
 
 #[derive(Default)]
 pub struct Explorer {
@@ -38,6 +45,7 @@ pub struct Explorer {
     pub loading: bool,
     /// Workspace-relative paths ('/' separated).
     pub files: Vec<String>,
+    pub dirs: Vec<String>,
     pub mounts: Vec<Mount>,
     /// Only the active repository, instead of the whole workspace folder.
     pub repo_mode: bool,
@@ -71,40 +79,80 @@ pub fn mounts(root: &Path, repos: &[(u64, PathBuf, String)]) -> Vec<Mount> {
     out
 }
 
-/// The whole workspace: the files of every repository (under its mount), and
-/// the files beside them on disk, without tools' caches.
-pub fn list_workspace(root: &Path, repos: &[(u64, PathBuf, String)]) -> Result<Listing, String> {
-    let mounts = mounts(root, repos);
-    let mut files = vec![];
-    let mut err = None;
-    for ((_, path, name), m) in repos.iter().zip(&mounts) {
-        // Deeper repositories (nested, submodules) list their own files.
-        let inner: Vec<&str> = mounts.iter().filter(|o| o.prefix.len() > m.prefix.len() && under(&o.prefix, &m.prefix)).map(|o| o.prefix.as_str()).collect();
-        match list_files(path) {
-            Ok(list) => {
-                for f in list {
-                    if f.ends_with('/') {
-                        continue;
-                    }
-                    let w = if m.prefix.is_empty() { f } else { format!("{}/{f}", m.prefix) };
-                    if !inner.iter().any(|i| under(&w, i)) {
-                        files.push(w);
-                    }
-                }
-            }
-            Err(e) => err = err.or(Some(format!("{name}: {e}"))),
+/// What is on disk under `root`, git-ignored files too, and the repositories
+/// that lie outside it. Only the folders in `open` are read, so a closed
+/// `node_modules` costs nothing.
+pub fn list_workspace(root: &Path, repos: &[(u64, PathBuf, String)], open: &HashSet<String>) -> Result<Listing, String> {
+    let mut out = Listing { mounts: mounts(root, repos), ..Default::default() };
+    // A workspace folder inside a repository shows that repository instead.
+    if !repos.iter().any(|(_, p, _)| root != p && root.starts_with(p)) {
+        let entries = read_entries(root, usize::MAX).map_err(|e| format!("{}: {e}", root.display()))?;
+        list_entries(root, "", entries, open, &mut out);
+    }
+    for ((_, path, _), prefix) in repos.iter().zip(out.mounts.iter().map(|m| m.prefix.clone()).collect::<Vec<_>>()) {
+        if !path.starts_with(root) {
+            list_dir(path, &prefix, false, open, &mut out);
         }
     }
-    // A workspace folder inside a repository has nothing more to show.
-    if !repos.iter().any(|(_, p, _)| root.starts_with(p)) {
-        files.extend(loose_files(root, &mounts));
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    File,
+    Dir,
+    /// A link to a folder.
+    DirLink,
+}
+
+/// The entries of a folder, at most `max`; git's own `.git` is left out.
+fn read_entries(dir: &Path, max: usize) -> std::io::Result<Vec<(String, Entry)>> {
+    let entries = std::fs::read_dir(dir)?.flatten().filter(|e| e.file_name() != ".git").filter_map(|e| {
+        let ft = e.file_type().ok()?;
+        let kind = if ft.is_dir() {
+            Entry::Dir
+        } else if ft.is_file() {
+            Entry::File
+        } else if ft.is_symlink() {
+            match std::fs::metadata(e.path()) {
+                Ok(m) if m.is_dir() => Entry::DirLink,
+                Ok(m) if !m.is_file() => return None,
+                // Broken links are shown too.
+                _ => Entry::File,
+            }
+        } else {
+            // Sockets, pipes and devices: nothing to open.
+            return None;
+        };
+        Some((e.file_name().to_string_lossy().into_owned(), kind))
+    });
+    Ok(entries.take(max).collect())
+}
+
+/// Add folder `rel`, and what is in it when it is open. A folder holding just
+/// one folder is read even when closed: the tree shows the two as one row.
+fn list_dir(dir: &Path, rel: &str, link: bool, open: &HashSet<String>, out: &mut Listing) {
+    out.dirs.push(rel.to_string());
+    let is_open = open.contains(rel);
+    // Closed links are not followed: no loops.
+    if link && !is_open {
+        return;
     }
-    if let (true, Some(e)) = (files.is_empty(), err) {
-        return Err(e);
+    // Folders that cannot be read look empty.
+    let entries = read_entries(dir, if is_open { usize::MAX } else { 2 }).unwrap_or_default();
+    if is_open || matches!(entries[..], [(_, Entry::Dir)]) {
+        list_entries(dir, rel, entries, open, out);
     }
-    files.sort();
-    files.dedup();
-    Ok((files, mounts))
+}
+
+fn list_entries(dir: &Path, rel: &str, entries: Vec<(String, Entry)>, open: &HashSet<String>, out: &mut Listing) {
+    for (name, kind) in entries {
+        let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        match kind {
+            Entry::File => out.files.push(path),
+            _ => list_dir(&dir.join(&name), &path, kind == Entry::DirLink, open, out),
+        }
+    }
 }
 
 /// `path` is `dir` or inside it.
@@ -150,26 +198,10 @@ fn walk_loose(dir: &Path, rel: &str, skip: &HashSet<&str>, out: &mut Vec<String>
     }
 }
 
-/// Tracked and untracked files (ignored ones left out), sorted.
-pub fn list_files(root: &Path) -> Result<Vec<String>, String> {
-    let out = crate::git::git_cmd(root)
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    let mut files: Vec<String> = out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
-    files.sort();
-    files.dedup();
-    Ok(files)
-}
-
 impl Explorer {
-    pub fn set_files(&mut self, (files, mounts): Listing) {
+    pub fn set_files(&mut self, l: Listing) {
         let keep = self.selected_path();
-        self.files = files;
-        self.mounts = mounts;
+        (self.files, self.dirs, self.mounts) = (l.files, l.dirs, l.mounts);
         self.rebuild();
         if let Some(p) = keep {
             self.select_path(&p);
@@ -178,7 +210,7 @@ impl Explorer {
 
     pub fn rebuild(&mut self) {
         // Every folder not open is collapsed.
-        let mut dirs: HashSet<String> = HashSet::new();
+        let mut dirs: HashSet<String> = self.dirs.iter().cloned().collect();
         for f in &self.files {
             let mut end = 0;
             while let Some(i) = f[end..].find('/') {
@@ -190,7 +222,7 @@ impl Explorer {
         let collapsed: HashSet<String> = dirs.into_iter().filter(|d| !self.open.contains(d)).collect();
         let paths: Vec<&str> = self.files.iter().map(|s| s.as_str()).collect();
         let stops: HashSet<String> = self.mounts.iter().map(|m| m.prefix.clone()).collect();
-        self.rows = tree::build_with(&paths, true, &collapsed, &stops);
+        self.rows = tree::build_with(&paths, &self.dirs, true, &collapsed, &stops);
         self.sel = self.sel.min(self.rows.len().saturating_sub(1));
     }
 
@@ -230,6 +262,10 @@ impl Explorer {
             self.open.insert(path[..end].to_string());
             end += 1;
         }
+        // Its folder may not have been read yet.
+        if !self.files.iter().any(|f| f == path) {
+            self.files.push(path.to_string());
+        }
         self.rebuild();
         self.select_path(path);
     }
@@ -239,6 +275,7 @@ impl Explorer {
         self.repo_mode = !self.repo_mode;
         crate::theme::config_set("files_view", toml::Value::String(if self.repo_mode { "repo" } else { "workspace" }.into()));
         self.files.clear();
+        self.dirs.clear();
         self.rows.clear();
         self.open.clear();
         (self.sel, self.scroll, self.stamp) = (0, 0, 0);
@@ -739,7 +776,7 @@ mod tests {
     #[test]
     fn explorer_tree() {
         let mut e = Explorer::default();
-        e.set_files((vec!["README.md".into(), "src/main.rs".into(), "src/ui/a.rs".into()], vec![]));
+        e.set_files(Listing { files: vec!["README.md".into(), "src/main.rs".into(), "src/ui/a.rs".into()], ..Default::default() });
         assert_eq!(e.rows.len(), 2);
         assert!(e.toggle(0));
         assert_eq!(e.rows.len(), 4);
@@ -749,13 +786,56 @@ mod tests {
     }
 
     #[test]
+    fn lists_everything_but_git() {
+        let tmp = std::env::temp_dir().join(format!("revisor-explore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (ws, out) = (tmp.join("ws"), tmp.join("web"));
+        for d in ["ws/.git", "ws/target/debug", "ws/node_modules/a", "ws/node_modules/b", "ws/empty", "web"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        for f in ["ws/.gitignore", "ws/.env", "ws/.git/HEAD", "ws/target/debug/bin", "ws/node_modules/a/i.js", "web/x.html"] {
+            std::fs::write(tmp.join(f), "target\nnode_modules\n.env\n").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&ws, ws.join("empty/loop")).unwrap();
+        let repos = vec![(1, ws.clone(), "ws".to_string()), (2, out, "web".to_string())];
+        let list = |open: &[&str]| {
+            let mut l = list_workspace(&ws, &repos, &open.iter().map(|s| s.to_string()).collect()).unwrap();
+            l.files.sort();
+            l.dirs.sort();
+            l
+        };
+        let l = list(&[]);
+        assert_eq!(l.files, [".env", ".gitignore"]);
+        // `target` holds only `debug`: both are known, to show them as one row.
+        for d in ["empty", "node_modules", "target", "target/debug", "web"] {
+            assert!(l.dirs.iter().any(|x| x == d), "{d}: {:?}", l.dirs);
+        }
+        assert!(!l.dirs.iter().any(|d| d.starts_with(".git") || d.starts_with("node_modules/")));
+        let l = list(&["node_modules", "target/debug", "web", "empty"]);
+        assert_eq!(l.files, [".env", ".gitignore", "target/debug/bin", "web/x.html"]);
+        assert!(l.dirs.iter().any(|d| d == "node_modules/b"));
+        assert!(!l.dirs.iter().any(|d| d.starts_with("empty/loop/")));
+        // Closed and empty folders have a row.
+        let mut e = Explorer::default();
+        e.set_files(list(&[]));
+        let rows: Vec<&str> = (0..e.rows.len()).filter_map(|i| e.row_path(i)).map(|(p, _)| p).collect();
+        assert_eq!(rows, ["empty", "node_modules", "target/debug", "web", ".env", ".gitignore"]);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
     fn workspace_tree_and_locate() {
         let root = Path::new("/ws");
         let repos = vec![(1, PathBuf::from("/ws/services/api"), "api".to_string()), (2, PathBuf::from("/elsewhere/web"), "web".to_string()), (3, PathBuf::from("/ws/services/api/vendor/lib"), "lib".to_string())];
         let m = mounts(root, &repos);
         assert_eq!(m.iter().map(|m| m.prefix.as_str()).collect::<Vec<_>>(), vec!["services/api", "web", "services/api/vendor/lib"]);
         let mut e = Explorer::default();
-        e.set_files((vec!["run.sh".into(), "services/api/src/main.rs".into(), "services/api/vendor/lib/x.c".into(), "web/index.html".into()], m));
+        e.set_files(Listing {
+            files: vec!["run.sh".into(), "services/api/src/main.rs".into(), "services/api/vendor/lib/x.c".into(), "web/index.html".into()],
+            mounts: m,
+            ..Default::default()
+        });
         assert_eq!(e.locate("run.sh"), (WORKSPACE, "run.sh".to_string()));
         assert_eq!(e.locate("services/api/src/main.rs"), (1, "src/main.rs".to_string()));
         // The deepest repository wins.

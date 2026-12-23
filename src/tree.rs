@@ -22,12 +22,13 @@ struct Node {
 /// Build display rows. In list mode every file is a depth-0 row (sorted by path).
 /// Folders whose path is in `collapsed` hide their content.
 pub fn build(paths: &[&str], tree: bool, collapsed: &HashSet<String>) -> Vec<FRow> {
-    build_with(paths, tree, collapsed, &HashSet::new())
+    build_with(paths, &[], tree, collapsed, &HashSet::new())
 }
 
-/// Like `build`; folders in `stops` (the repositories of the workspace tree) end
+/// Like `build`; the folders `dirs` get a row even when no path is in them, and
+/// folders in `stops` (the repositories of the workspace tree) end
 /// a compacted chain, so they keep a row of their own.
-pub fn build_with(paths: &[&str], tree: bool, collapsed: &HashSet<String>, stops: &HashSet<String>) -> Vec<FRow> {
+pub fn build_with(paths: &[&str], dirs: &[String], tree: bool, collapsed: &HashSet<String>, stops: &HashSet<String>) -> Vec<FRow> {
     if !tree {
         let mut idx: Vec<usize> = (0..paths.len()).collect();
         idx.sort_by(|a, b| paths[*a].cmp(paths[*b]));
@@ -42,6 +43,12 @@ pub fn build_with(paths: &[&str], tree: bool, collapsed: &HashSet<String>, stops
             n = n.dirs.entry(d.to_string()).or_default();
         }
         n.files.push((file.to_string(), i));
+    }
+    for d in dirs {
+        let mut n = &mut root;
+        for part in d.split('/').filter(|s| !s.is_empty()) {
+            n = n.dirs.entry(part.to_string()).or_default();
+        }
     }
     let mut out = vec![];
     walk(&root, "", 0, collapsed, stops, &mut out);
@@ -95,7 +102,7 @@ mod tests {
         assert_eq!(build(&paths, true, &collapsed).len(), 4);
         // A repository folder keeps a row of its own: no `docs/x/y` chain through it.
         let stops: HashSet<String> = ["docs/x".to_string()].into();
-        let rows = build_with(&paths, true, &HashSet::new(), &stops);
+        let rows = build_with(&paths, &[], true, &HashSet::new(), &stops);
         assert!(rows.contains(&FRow::Dir { path: "docs".into(), label: "docs".into(), depth: 0 }));
         assert!(rows.contains(&FRow::Dir { path: "docs/x".into(), label: "x".into(), depth: 1 }));
         assert!(rows.contains(&FRow::Dir { path: "docs/x/y".into(), label: "y".into(), depth: 2 }));

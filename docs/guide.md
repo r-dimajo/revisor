@@ -181,8 +181,9 @@ git command revisor runs; it opens by itself on errors).
 
 Files, Search, Terminal and Agents work on the whole workspace folder: its repositories
 (with their branch) and the files beside them, like launch scripts or local settings,
-which you can open and edit too. Dependency and cache folders (`node_modules`,
-`target`, …) are left out. The switch on the Files border (or `w`) narrows it to the
+which you can open and edit too. Files shows everything on disk, git-ignored files
+included, except `.git`; Search leaves out ignored files, and dependency and cache
+folders (`node_modules`, `target`, …). The switch on the Files border (or `w`) narrows Files to the
 active repository. Right-click a file or folder for New File/Folder, Cut, Copy, Paste,
 Rename, Delete and Copy (Relative) Path; repository folders themselves are left alone.
 

@@ -6413,10 +6413,9 @@ impl App {
 // ---------------------------------------------------------------------------
 
 impl App {
-    /// Files of the active repository: (re)load them when the repository or
-    /// its changes moved on. Called while the view is drawn.
-    /// List the workspace again when a repository, its status, or (every few
-    /// seconds) the files beside the repositories may have changed.
+    /// List the open folders of the workspace again when one was opened, when a
+    /// repository or its status changed, and every 2 seconds. Called while the
+    /// view is drawn.
     pub fn ensure_explorer(&mut self) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         use std::hash::{Hash, Hasher};
@@ -6433,7 +6432,10 @@ impl App {
             }
         }
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        (secs / 5).hash(&mut h);
+        (secs / 2).hash(&mut h);
+        let mut open: Vec<&String> = self.explorer.open.iter().collect();
+        open.sort();
+        open.hash(&mut h);
         let stamp = h.finish();
         if self.explorer.stamp == stamp || self.explorer.loading {
             return;
@@ -6446,11 +6448,12 @@ impl App {
             self.explorer.loading = false;
             return;
         }
+        let open = self.explorer.open.clone();
         std::thread::spawn(move || {
             let result = match only {
                 // The active repository alone, at the top of the tree.
-                Some((id, path)) => crate::explore::list_files(&path).map(|f| (f, vec![crate::explore::Mount { prefix: String::new(), repo: id }])),
-                None => crate::explore::list_workspace(&root, &repos),
+                Some((id, path)) => crate::explore::list_workspace(&path, &[(id, path.clone(), String::new())], &open),
+                None => crate::explore::list_workspace(&root, &repos, &open),
             };
             let _ = tx.send(Msg::Files { stamp, result });
         });
