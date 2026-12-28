@@ -149,7 +149,9 @@ fn main() -> Result<()> {
     if paths.is_empty() {
         paths.push(cwd.clone());
     }
-    let root = paths.first().cloned().unwrap_or(cwd);
+    // Resolved like the repositories' paths, or `revisor dir/` would take the
+    // repository in `dir` for one outside the workspace.
+    let root = git::canonical(paths.first().unwrap_or(&cwd));
     let mut repos = vec![];
     for p in &paths {
         let folders = if p.extension().map(|e| e == "code-workspace").unwrap_or(false) {
