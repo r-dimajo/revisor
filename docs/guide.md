@@ -4,8 +4,8 @@ The [README](../README.md) is the short version. This is everything else.
 
 ## Install options
 
-The script installs one static binary to `~/.local/bin` (Linux and WSL, macOS; x86_64
-and arm64). `sh -s -- --dir /usr/local/bin` picks another folder, `--version v0.2.0` a
+The script installs one static binary to `~/.local/bin` (Linux and WSL on x86_64 and
+arm64, macOS on x86_64; on Apple silicon it builds from source, which needs Rust). `sh -s -- --dir /usr/local/bin` picks another folder, `--version v0.2.0` a
 release. On Windows 10/11 it goes to `%LOCALAPPDATA%\Programs\revisor` and into your
 `PATH`; use Windows Terminal (the built-in terminal starts PowerShell).
 
