@@ -42,7 +42,7 @@ smallest machines.
 
 ## Install
 
-Linux, WSL, macOS:
+Linux, WSL, macOS (built from source there, which needs [Rust](https://rustup.rs)):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/r-dimajo/revisor/main/install.sh | sh

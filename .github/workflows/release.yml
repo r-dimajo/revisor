@@ -38,9 +38,8 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
-          # No aarch64-apple-darwin: GitHub's arm64 macOS runners (macos-latest too) are
-          # often unavailable, and one missing build holds back the whole release.
-          - { target: x86_64-apple-darwin, os: macos-15-intel, zig: false }
+          # No macOS: GitHub's macOS runners are often unavailable, and one missing
+          # build holds back the whole release. install.sh builds from source there.
           - { target: x86_64-pc-windows-msvc, os: windows-latest, zig: false }
           - { target: aarch64-pc-windows-msvc, os: windows-latest, zig: false }
     runs-on: ${{ matrix.os }}
