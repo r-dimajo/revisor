@@ -5051,6 +5051,13 @@ impl App {
         self.parked.iter().chain(self.editor.iter()).any(|e| e.repo == repo && e.path == path && e.modified())
     }
 
+    /// Back to the view the editor was opened from, or to another of this tab
+    /// when that one is not here: leaving the editor never changes tab.
+    fn leave_editor(&mut self) {
+        let back = if self.dock.has(self.editor_back) { self.editor_back } else { self.first_view() };
+        self.set_focus(back);
+    }
+
     /// Move the keyboard focus to the file view.
     pub fn focus_editor(&mut self) {
         if self.focus != Pane::Changes {
@@ -5293,7 +5300,7 @@ impl App {
             app.diff.title.clear();
             app.diff.error = None;
             app.diff.loading = false;
-            app.set_focus(app.editor_back);
+            app.leave_editor();
         }));
     }
 
@@ -5883,8 +5890,7 @@ impl App {
                     e.anchor = None;
                 } else {
                     // Back to the list the file was opened from; the file stays on screen.
-                    let back = self.editor_back;
-                    return self.set_focus(back);
+                    return self.leave_editor();
                 }
             }
             _ => return,
