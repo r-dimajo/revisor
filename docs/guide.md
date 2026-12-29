@@ -169,8 +169,9 @@ in for that host, or the forge's own error.
 ## Views and layout
 
 Views are grouped in **tabs**, each with its own layout and its own editor. A first
-start has three: **Workspace** (the agent, Files and Search, an editor), **Changes**
-(Source Control, Git Graph, the diff) and **Reviews** (pull requests and their files).
+start has three: **Workspace** (Files and Search, an editor over a terminal, the agent),
+**Changes** (Source Control, Git Graph, the diff, the output) and **Reviews** (pull
+requests and their files).
 `Alt+1`–`9` go to a tab. `+` adds one; right-click a tab to add a view, rename it,
 reset its layout, move or close it. The repositories are in every tab, with one
 selection for all. The tab bar goes on top, at the bottom or on the left: see Settings

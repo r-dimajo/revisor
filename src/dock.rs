@@ -214,40 +214,33 @@ impl Dock {
         Dock { root, next_id: 200, home: vec![], stash: None }
     }
 
-    /// Workspace tab: the agent beside the files and the editor.
+    /// Workspace tab: the files, the editor over a terminal, and the agent.
     pub fn workspace() -> Dock {
         let g = |id, tabs: &[View]| Node::Group(Group { id, tabs: tabs.to_vec(), active: 0, collapsed: false });
         let root = Node::Split {
             id: 100,
             dir: Dir::Row,
             kids: vec![
-                (0.18, g(1, &[View::Repos])),
-                (0.42, Node::Split { id: 101, dir: Dir::Col, kids: vec![(0.4, g(2, &[View::Explorer, View::Search])), (0.6, g(3, &[View::Changes]))] }),
-                (0.40, g(4, &[View::Agents])),
+                (0.194, Node::Split { id: 101, dir: Dir::Col, kids: vec![(0.5, g(1, &[View::Repos, View::Search])), (0.5, g(2, &[View::Explorer]))] }),
+                (0.453, Node::Split { id: 102, dir: Dir::Col, kids: vec![(0.75, g(3, &[View::Changes])), (0.25, g(4, &[View::Terminal]))] }),
+                (0.353, g(5, &[View::Agents])),
             ],
         };
         Dock { root, next_id: 200, home: vec![], stash: None }
     }
 
-    /// Changes tab: source control and the graph beside the diff.
+    /// Changes tab: source control, a wide graph and the diff, over the output.
     pub fn changes() -> Dock {
-        let g = |id, tabs: &[View]| Node::Group(Group { id, tabs: tabs.to_vec(), active: 0, collapsed: false });
-        let root = Node::Split {
-            id: 100,
-            dir: Dir::Row,
-            kids: vec![
-                (0.18, g(1, &[View::Repos])),
-                (0.32, Node::Split { id: 101, dir: Dir::Col, kids: vec![(0.55, g(2, &[View::Scm])), (0.45, g(3, &[View::Graph]))] }),
-                (0.50, g(4, &[View::Changes, View::Output])),
-            ],
-        };
+        let g = |id, tabs: &[View], active| Node::Group(Group { id, tabs: tabs.to_vec(), active, collapsed: false });
+        let top = Node::Split { id: 101, dir: Dir::Row, kids: vec![(0.178, g(1, &[View::Repos, View::Scm], 1)), (0.597, g(2, &[View::Graph], 0)), (0.225, g(3, &[View::Changes], 0))] };
+        let root = Node::Split { id: 100, dir: Dir::Col, kids: vec![(0.95, top), (0.05, g(4, &[View::Output], 0))] };
         Dock { root, next_id: 200, home: vec![], stash: None }
     }
 
     /// Reviews tab: the pull requests beside their files.
     pub fn reviews() -> Dock {
         let g = |id, tabs: &[View]| Node::Group(Group { id, tabs: tabs.to_vec(), active: 0, collapsed: false });
-        let root = Node::Split { id: 100, dir: Dir::Row, kids: vec![(0.18, g(1, &[View::Repos])), (0.32, g(2, &[View::Pulls])), (0.50, g(3, &[View::Changes]))] };
+        let root = Node::Split { id: 100, dir: Dir::Row, kids: vec![(0.18, g(1, &[View::Repos])), (0.333, g(2, &[View::Pulls])), (0.487, g(3, &[View::Changes]))] };
         Dock { root, next_id: 200, home: vec![], stash: None }
     }
 
@@ -1076,7 +1069,8 @@ mod tests {
             assert!(d.has(View::Repos));
             assert!(d.has(View::Changes));
         }
-        assert!(!Dock::workspace().has(View::Terminal));
+        assert!(Dock::workspace().shown(View::Repos) && Dock::workspace().shown(View::Terminal));
+        assert!(Dock::changes().shown(View::Scm));
         let mut d = Dock::from_toml(&Dock::changes().to_toml()).unwrap();
         d.close(View::Repos);
         assert!(!d.has(View::Repos));
