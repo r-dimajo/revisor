@@ -29,8 +29,36 @@ fn put(buf: &mut Buffer, x: u16, y: u16, maxw: u16, s: &str, style: Style) -> u1
     ex.saturating_sub(x)
 }
 
-/// Like `put` but ends with an ellipsis when the text does not fit.
+// Sideways scrolling of the lists. A list scrolled by n columns is painted again
+// on a canvas n columns wider, and the part in view is copied to the screen: what
+// is aligned to the right stays there, the rest moves (see `draw_sideways`).
+thread_local! {
+    /// The part of the view being painted that scrolls sideways.
+    static LIST: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// Texts that did not fit: position and columns missing.
+    static CUTS: std::cell::RefCell<Vec<(u16, u16, u16)>> = const { std::cell::RefCell::new(vec![]) };
+    /// Columns the canvas has more than the view (0: painting the screen).
+    static WIDER: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+/// Widest sideways offset of a list.
+const MAX_SIDE: u16 = 2000;
+
+fn cut(x: u16, y: u16, missing: usize) {
+    CUTS.with(|c| c.borrow_mut().push((x, y, missing.min(MAX_SIDE as usize) as u16)));
+}
+
+/// Like `put` but ends with an ellipsis when the text does not fit; scrolling the
+/// list sideways shows the rest.
 fn put_trunc(buf: &mut Buffer, x: u16, y: u16, maxw: u16, s: &str, style: Style) -> u16 {
+    if maxw > 0 && s.width() > maxw as usize {
+        cut(x, y, s.width() - maxw as usize);
+    }
+    put_fixed(buf, x, y, maxw, s, style)
+}
+
+/// Like `put_trunc`, in a column whose width does not depend on the view's.
+fn put_fixed(buf: &mut Buffer, x: u16, y: u16, maxw: u16, s: &str, style: Style) -> u16 {
     if maxw == 0 {
         return 0;
     }
@@ -555,29 +583,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         let v = g.view();
         group_frame(app, buf, r, &g.tabs, v, &th);
-        let c = match v {
-            Pane::Repos => {
-                draw_repos(app, buf, r, &th);
-                None
-            }
-            Pane::Scm => draw_scm(app, buf, r, &th, &mut a),
-            Pane::Graph => draw_graph(app, buf, r, &th, &mut a),
-            Pane::Changes => draw_diff(app, buf, r, &th, &mut a),
-            Pane::Output => {
-                let inner = Rect { x: r.x + 1, y: r.y + 1, width: r.width.saturating_sub(2), height: r.height.saturating_sub(2) };
-                let te = app.tabs_end;
-                draw_output(app, buf, r, inner, te, &th);
-                a.out_body = inner;
-                None
-            }
-            Pane::Explorer => draw_explorer(app, buf, r, &th),
-            Pane::Search => draw_search(app, buf, r, &th),
-            Pane::Terminal | Pane::Agents => draw_sessions(app, buf, r, &th, v),
-            Pane::Pulls => {
-                draw_pulls(app, buf, r, &th);
-                None
-            }
-        };
+        let first_hit = app.hits.len();
+        LIST.set(None);
+        CUTS.with(|c| c.borrow_mut().clear());
+        let c = draw_view(app, buf, r, &th, &mut a, v);
+        if let Some(list) = LIST.take() {
+            draw_sideways(app, buf, r, &th, &a, v, list, first_hit);
+        }
         if app.focus == v {
             cursor = cursor.or(c);
         }
@@ -635,6 +647,86 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
+fn draw_view(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, a: &mut Areas, v: Pane) -> Option<(u16, u16)> {
+    match v {
+        Pane::Repos => {
+            draw_repos(app, buf, r, th);
+            None
+        }
+        Pane::Scm => draw_scm(app, buf, r, th, a),
+        Pane::Graph => draw_graph(app, buf, r, th, a),
+        Pane::Changes => draw_diff(app, buf, r, th, a),
+        Pane::Output => {
+            let inner = Rect { x: r.x + 1, y: r.y + 1, width: r.width.saturating_sub(2), height: r.height.saturating_sub(2) };
+            let te = app.tabs_end;
+            draw_output(app, buf, r, inner, te, th);
+            a.out_body = inner;
+            None
+        }
+        Pane::Explorer => draw_explorer(app, buf, r, th),
+        Pane::Search => draw_search(app, buf, r, th),
+        Pane::Terminal | Pane::Agents => draw_sessions(app, buf, r, th, v),
+        Pane::Pulls => {
+            draw_pulls(app, buf, r, th);
+            None
+        }
+    }
+}
+
+/// The columns missing in the rows of `list`, of what was just painted.
+fn missing(list: Rect) -> u16 {
+    CUTS.with(|c| std::mem::take(&mut *c.borrow_mut())).into_iter().filter(|(x, y, _)| list.contains(Position { x: *x, y: *y })).map(|c| c.2).max().unwrap_or(0)
+}
+
+/// View `v` was just painted in `r`: when its `list` is scrolled sideways, paint
+/// it on a wider canvas and show that part instead.
+#[allow(clippy::too_many_arguments)]
+fn draw_sideways(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, a: &Areas, v: Pane, list: Rect, first_hit: usize) {
+    let room = missing(list);
+    let side = &mut app.side[v.index()];
+    if room == 0 {
+        // Everything fits: back to the start.
+        *side = Default::default();
+        return;
+    }
+    let off = side.off;
+    if off == 0 {
+        side.room = room;
+        return;
+    }
+    let mut wide = Buffer::empty(Rect { width: r.width + off, ..r });
+    let all = wide.area;
+    fill(&mut wide, all, Style::new().bg(th.bg).fg(th.fg));
+    let (areas, hover, bars) = (app.areas, app.hover, BARS.with(|b| b.borrow().len()));
+    if let Some((x, y)) = hover.filter(|(x, y)| list.contains(Position { x: *x, y: *y })) {
+        app.hover = Some((x + off, y));
+    }
+    let hits = app.hits.len();
+    WIDER.set(off);
+    draw_view(app, &mut wide, Rect { width: r.width + off, ..r }, th, &mut a.clone(), v);
+    WIDER.set(0);
+    LIST.set(None);
+    (app.areas, app.hover) = (areas, hover);
+    BARS.with(|b| b.borrow_mut().truncate(bars));
+    app.side[v.index()].room = missing(Rect { width: list.width + off, ..list });
+    for y in list.top()..list.bottom() {
+        for x in list.left()..list.right() {
+            if let (Some(to), Some(from)) = (buf.cell_mut((x, y)), wide.cell((x + off, y))) {
+                *to = from.clone();
+            }
+        }
+    }
+    // The same for the clickable parts.
+    let shown = Rect { x: list.x + off, ..list };
+    let moved: Vec<(Rect, Hit)> = app.hits.drain(hits..).map(|(q, h)| (q.intersection(shown), h)).filter(|(q, _)| !q.is_empty()).map(|(q, h)| (Rect { x: q.x - off, ..q }, h)).collect();
+    let mut k = 0;
+    app.hits.retain(|(q, _)| {
+        k += 1;
+        k <= first_hit || !q.intersects(list)
+    });
+    app.hits.extend(moved);
+}
+
 // ---------------------------------------------------------------------------
 // Repositories
 // ---------------------------------------------------------------------------
@@ -650,6 +742,7 @@ fn draw_repos(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     let n = app.repos.len();
     let scroll = app.repos_scroll.min((n + 1).saturating_sub(h));
     app.repos_scroll = scroll;
+    LIST.set(Some(inner));
     for (vi, i) in (scroll..n).enumerate() {
         if vi >= h {
             break;
@@ -843,6 +936,7 @@ fn draw_scm(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut Ar
     if let Some(rp) = app.repo_mut() {
         rp.scm.scroll = scroll;
     }
+    LIST.set(Some(list));
     for (vi, ri) in (scroll..rows.len()).enumerate() {
         if vi >= h {
             break;
@@ -991,7 +1085,7 @@ fn draw_pulls(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
     };
     // Lay the rows out for this width (thread notes wrap).
     if let Some(rv) = app.pulls.get_mut(&id).and_then(|p| p.open.as_mut()) {
-        rv.width = w;
+        rv.width = w - WIDER.get();
     }
     let rows = app.pr_rows();
     let open = app.pulls.get(&id).is_some_and(|p| p.open.is_some());
@@ -1031,6 +1125,7 @@ fn draw_pulls(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
             None => p.scroll = scroll,
         }
     }
+    LIST.set(Some(list));
     let p = app.pulls.get(&id).expect("pulls");
     let rv = p.open.as_ref();
     let mut buttons: Vec<(Rect, &str, PrAct)> = vec![];
@@ -1132,7 +1227,7 @@ fn draw_pulls(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) {
                         Some(l) => format!("{name}:{}{l} ", if th_.old_side { "−" } else { "" }),
                         None => format!("{name} "),
                     };
-                    x += put_trunc(buf, x, y, rr.right().saturating_sub(x).min(30), &at, fg(th.blue));
+                    x += put_fixed(buf, x, y, rr.right().saturating_sub(x).min(30), &at, fg(th.blue));
                 }
                 let first = th_.notes.first();
                 let who = first.map(|n| n.author.clone()).unwrap_or_default();
@@ -1235,6 +1330,8 @@ fn put_file(buf: &mut Buffer, x: u16, y: u16, maxw: u16, path: &str, show_dir: b
     if show_dir && !dir.is_empty() && cx + 3 < end {
         cx += 1;
         cx += put_trunc(buf, cx, y, end.saturating_sub(cx), dir, fg(th.faint));
+    } else if show_dir && !dir.is_empty() {
+        cut(x, y, dir.width() + 1);
     }
     cx
 }
@@ -1358,7 +1455,9 @@ struct Cols {
 }
 
 fn columns(inner: Rect, lanes: usize, prefs: [u16; 4]) -> Cols {
-    let w = inner.width;
+    // Scrolled sideways: the same columns, only the description is wider.
+    let wider = WIDER.get();
+    let w = inner.width - wider;
     let gw = if prefs[0] > 0 { prefs[0].clamp(4, (w * 2 / 3).max(4)) } else { ((lanes as u16) * 2 + 1).clamp(6, (w * 2 / 5).max(6)) };
     let (mut dw, mut aw, mut cw) = (prefs[1], prefs[2], prefs[3]);
     let gap = |c: u16| if c > 0 { 1 } else { 0 };
@@ -1377,6 +1476,7 @@ fn columns(inner: Rect, lanes: usize, prefs: [u16; 4]) -> Cols {
         dw = 0;
         desc = rest(dw, aw, cw);
     }
+    desc += wider;
     let x = inner.x;
     let g = (x, gw);
     let d = (x + gw + 1, desc);
@@ -1467,6 +1567,8 @@ fn draw_graph(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut 
     app.areas.gcols = [cols.graph, cols.desc, cols.date, cols.author, cols.commit];
     areas.gcols = app.areas.gcols;
     let hy = inner.y + 1;
+    // The headers move with their columns.
+    LIST.set(Some(Rect { y: hy, height: inner.height - 1, ..inner }));
     let hs = bold(th.dim);
     bg(buf, row(inner, hy), th.sel_dim);
     app.hits.push((row(inner, hy), Hit::GraphHeader));
@@ -1598,8 +1700,8 @@ fn draw_graph(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme, areas: &mut 
                 };
                 put_trunc(buf, x, yy, dend.saturating_sub(x), &node.subject, subj_style);
                 let date = if node.kind == NodeKind::Uncommitted { "*".to_string() } else { fmt_date(node.time) };
-                put_trunc(buf, cols.date.0, yy, cols.date.1, &date, fg(th.dim));
-                put_trunc(buf, cols.author.0, yy, cols.author.1, &node.author, fg(th.dim));
+                put_fixed(buf, cols.date.0, yy, cols.date.1, &date, fg(th.dim));
+                put_fixed(buf, cols.author.0, yy, cols.author.1, &node.author, fg(th.dim));
                 let hash = if node.kind == NodeKind::Uncommitted { "*".into() } else { node.id.chars().take(8).collect::<String>() };
                 put(buf, cols.commit.0, yy, cols.commit.1, &hash, fg(th.faint));
             }
@@ -2333,6 +2435,7 @@ fn draw_output(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
     let max = o.lines.len().saturating_sub(h);
     let scroll = if o.follow { max } else { o.scroll.min(max) };
     let sel = o.sel.map(|(a, b)| (a.min(b), a.max(b)));
+    LIST.set(Some(inner));
     for (vi, l) in o.lines.iter().skip(scroll).take(h).enumerate() {
         let yy = inner.y + vi as u16;
         let rr = row(inner, yy);
@@ -2359,7 +2462,7 @@ fn draw_output(app: &mut App, buf: &mut Buffer, r: Rect, inner: Rect, tabs_end: 
                 let mut x = rr.x + 1;
                 x += put(buf, x, yy, w, &l.time, fg(th.faint)) + 1;
                 x += put(buf, x, yy, 2, icon, icon_style) + 1;
-                x += put_trunc(buf, x, yy, 16.min(rr.right().saturating_sub(x)), &l.repo, fg(th.accent)) + 1;
+                x += put_fixed(buf, x, yy, 16.min(rr.right().saturating_sub(x)), &l.repo, fg(th.accent)) + 1;
                 let mw = l.meta.width() as u16;
                 let cmd_w = rr.right().saturating_sub(x + mw + 2);
                 put_trunc(buf, x, yy, cmd_w, &l.text, cmd_style);
@@ -2452,6 +2555,7 @@ fn draw_explorer(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option
     let total = e.rows.len();
     let scroll = follow(e.sel, e.scroll, h, total);
     app.explorer.scroll = scroll;
+    LIST.set(Some(list));
     let e = &app.explorer;
     let sel = e.sel;
     let mut hits = vec![];
@@ -2631,6 +2735,7 @@ fn draw_search(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option<(
     let h = list.height as usize;
     let scroll = follow(app.search.sel, app.search.scroll, h, total);
     app.search.scroll = scroll;
+    LIST.set(Some(list));
     let s = &app.search;
     let mut hits = vec![];
     let hl = Style::new().fg(th.fg).bg(theme::blend(th.yellow, th.bg, 0.45)).add_modifier(Modifier::BOLD);
@@ -2672,7 +2777,7 @@ fn draw_search(app: &mut App, buf: &mut Buffer, r: Rect, th: &Theme) -> Option<(
             SRow::Match(fi, mi, depth) => {
                 let m = &s.results[fi].matches[mi];
                 let x0 = rr.x + 3 + depth * 2;
-                let lw = rr.right().saturating_sub(x0 + 1) as usize;
+                let lw = rr.right().saturating_sub(x0 + 1 + WIDER.get()) as usize;
                 // Leading blanks off; start a little before the first match if it is far.
                 let lead = m.text.len() - m.text.trim_start().len();
                 let first = m.ranges.first().map(|r| r.0).unwrap_or(lead);
@@ -3344,7 +3449,7 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
         ("Terminal · Agents", &[("keys go to the program", "Alt+1-9 and Alt+arrows leave it"), ("Alt+N  Alt+W", "Terminal: new shell / close it"), ("Alt+,  Alt+.", "Terminal: previous / next shell"), ("drag", "Select text and copy it"), ("Ctrl+click", "Open a file:line or URL from the output"), ("Alt+A in the Editor", "Comment the selected lines for the agent"), ("right-click Agents", "Restart / change the agent, connect it to revisor (MCP)"), ("✦ Generate on the commit box", "The agent writes the commit message (right-click: its rules)"), ("Shift+PgUp/PgDn, wheel", "Scroll back")]),
         ("Pane (Ctrl+p)", &[("a  x", "Add a view / close the focused one"), ("HJKL", "Move the focused view to that side"), ("s  z", "Side bar / zoom"), ("hjkl", "Move focus")]),
         ("Resize (Ctrl+n)", &[("hjkl / arrows, + -", "Move borders, grow / shrink pane"), ("c  < >  0", "Graph column: pick, narrow / widen, reset")]),
-        ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag a tab", "Move a view: onto tabs, a side, or a screen edge"), ("_ on a border", "Fold the group in place (click it to open)"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll (Shift/Alt+wheel: a page)"), ("drag a scrollbar", "Scroll fast to any point")]),
+        ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag a tab", "Move a view: onto tabs, a side, or a screen edge"), ("_ on a border", "Fold the group in place (click it to open)"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll (Alt+wheel: a page)"), ("trackpad, Shift+wheel", "Scroll sideways"), ("drag a scrollbar", "Scroll fast to any point")]),
     ];
     // Two columns when there is room: Global on the left, the rest on the right.
     let two = area.width >= 130;

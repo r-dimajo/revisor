@@ -442,6 +442,13 @@ impl Repo {
     }
 }
 
+/// How far a list is scrolled sideways, and how much further it can go.
+#[derive(Default, Clone, Copy)]
+pub struct Side {
+    pub off: u16,
+    pub room: u16,
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct Areas {
     pub main: Rect,
@@ -595,6 +602,10 @@ pub struct App {
     pub spinner: usize,
     pub root: PathBuf,
     last_click: Option<(Instant, u16, u16)>,
+    /// Lists scrolled sideways, by `View::index()`.
+    pub side: [Side; crate::dock::VIEWS.len()],
+    /// The last turn of the wheel up or down.
+    last_wheel: Option<Instant>,
     tx: Sender<Msg>,
     /// Shells of the TERMINAL view (the first starts when the view first shows).
     pub shells: crate::sessions::Sessions,
@@ -740,6 +751,8 @@ impl App {
             spinner: 0,
             root: root.clone(),
             last_click: None,
+            side: Default::default(),
+            last_wheel: None,
             tx,
             rx,
             diff_generation: 0,
@@ -3261,8 +3274,8 @@ impl App {
         match k.code {
             KeyCode::Char('j') | KeyCode::Down => d.scroll = (d.scroll + 1).min(n.saturating_sub(1)),
             KeyCode::Char('k') | KeyCode::Up => d.scroll = d.scroll.saturating_sub(1),
-            KeyCode::Char('h') | KeyCode::Left => d.hscroll = d.hscroll.saturating_sub(4),
-            KeyCode::Char('l') | KeyCode::Right => d.hscroll += 4,
+            KeyCode::Char('h') | KeyCode::Left => self.diff_side(-4),
+            KeyCode::Char('l') | KeyCode::Right => self.diff_side(4),
             KeyCode::PageDown | KeyCode::Char(' ') => d.scroll = (d.scroll + page).min(n.saturating_sub(1)),
             KeyCode::PageUp => d.scroll = d.scroll.saturating_sub(page),
             KeyCode::Char('g') | KeyCode::Home => d.scroll = 0,
@@ -3483,7 +3496,7 @@ impl App {
         let c = self.areas.gcols;
         let desc_room = c[1].1.saturating_sub(20);
         if k == 0 {
-            let w = x.saturating_sub(c[0].0).max(4);
+            let w = (x + self.side[Pane::Graph.index()].off).saturating_sub(c[0].0).max(4);
             self.graph_cols[0] = w.min(c[0].1 + desc_room);
         } else {
             let (cx, cw) = c[k + 1];
@@ -3815,14 +3828,57 @@ impl App {
             }
             MouseEventKind::ScrollDown if self.help => self.help_scroll += 3,
             MouseEventKind::ScrollUp if self.help => self.help_scroll = self.help_scroll.saturating_sub(3),
-            // Shift or Alt + wheel: a page at a time.
+            // Shift + wheel: sideways, for mice with one wheel.
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if m.modifiers.contains(KeyModifiers::SHIFT) => self.scroll_side(x, y, if m.kind == MouseEventKind::ScrollDown { 4 } else { -4 }),
+            // Fingers moving up or down a trackpad drift a little: not sideways then.
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight if self.last_wheel.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) => self.dirty = false,
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => self.scroll_side(x, y, if m.kind == MouseEventKind::ScrollRight { 4 } else { -4 }),
+            // Alt + wheel: a page at a time.
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                let fast = m.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+                self.last_wheel = Some(Instant::now());
+                let fast = m.modifiers.contains(KeyModifiers::ALT);
                 let step = if fast { self.placed.group_at(x, y).map(|(_, r)| r.height.saturating_sub(4).max(3) as i32).unwrap_or(20) } else { 3 };
                 self.scroll_at(x, y, if m.kind == MouseEventKind::ScrollDown { step } else { -step });
             }
             _ => self.dirty = false,
         }
+    }
+
+    /// Scroll the view at `x`, `y` sideways by `d` columns.
+    fn scroll_side(&mut self, x: u16, y: u16, d: i32) {
+        if self.menu.is_some() || self.dialog.is_some() || self.help || self.settings.is_some() {
+            return;
+        }
+        // To a terminal's program, if it wants the mouse.
+        if let Some(Hit::TermText(p, ox, oy)) = self.hit_at(x, y) {
+            if let Some(t) = self.sessions_mut(p).current_mut().and_then(|s| s.term.as_mut()).filter(|t| t.scrolled == 0) {
+                t.mouse(if d < 0 { 66 } else { 67 }, x - ox, y - oy, false, false);
+            }
+            return;
+        }
+        match self.pane_of(x, y) {
+            Some(Pane::Changes) if self.show_editor() => {
+                if let Some(e) = self.editor.as_mut() {
+                    e.scroll_side(d as isize);
+                }
+            }
+            Some(Pane::Changes) => self.diff_side(d as isize),
+            Some(p) => {
+                let s = &mut self.side[p.index()];
+                let step = if d < 0 { -(d.unsigned_abs().min(s.off as u32) as i32) } else { d.min(s.room as i32) };
+                s.off = (s.off as i32 + step) as u16;
+                s.room = (s.room as i32 - step) as u16;
+            }
+            None => {}
+        }
+    }
+
+    /// Scroll the patch sideways, up to its longest line.
+    fn diff_side(&mut self, d: isize) {
+        let longest = self.diff.lines.iter().map(|l| crate::editor::disp_col(&l.text, usize::MAX, 4)).max().unwrap_or(0);
+        // The line numbers take 12 columns.
+        let max = (longest + 14).saturating_sub(self.areas.diff_body.width as usize);
+        self.diff.hscroll = crate::editor::side_step(self.diff.hscroll, d, max);
     }
 
     /// The mouse was released: copy what was selected in a terminal.

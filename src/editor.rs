@@ -264,6 +264,11 @@ pub fn disp_col(s: &str, col: usize, tabw: usize) -> usize {
     x
 }
 
+/// Sideways offset `at` moved by `d`: up to `max`, or where it already was.
+pub fn side_step(at: usize, d: isize, max: usize) -> usize {
+    at.saturating_add_signed(d).min(max.max(at))
+}
+
 /// Char index of the display column `x` (clamped to the line end).
 pub fn col_at(s: &str, x: usize, tabw: usize) -> usize {
     let mut w = 0;
@@ -969,6 +974,23 @@ impl Editor {
         self.scroll = (self.scroll as isize + d).clamp(0, max as isize) as usize;
     }
 
+    /// Scroll sideways, up to the longest line shown.
+    pub fn scroll_side(&mut self, d: isize) {
+        self.refresh_diff();
+        let width = |s: &String| disp_col(s, usize::MAX, self.tabw);
+        let longest = self
+            .vrows
+            .iter()
+            .filter_map(|v| match v {
+                VRow::Line(i) => self.lines.get(*i).map(width),
+                VRow::Deleted(i) => self.base.as_ref().and_then(|b| b.get(*i)).map(width),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        self.hscroll = side_step(self.hscroll, d, (longest + 2).saturating_sub(self.view_w));
+    }
+
     // --- editing -------------------------------------------------------------
 
     /// Save an undo point unless this edit continues the previous one (typing a word).
@@ -1429,6 +1451,24 @@ mod tests {
         e.view_w = 40;
         e.set_base(Some(base.as_bytes().to_vec()));
         e
+    }
+
+    #[test]
+    fn scrolls_sideways_to_the_longest_line_shown() {
+        let mut e = ed("a\nshort\n", "a\na deleted line of 29 columns.\n");
+        e.view_w = 20;
+        e.scroll_side(-4);
+        assert_eq!(e.hscroll, 0);
+        for _ in 0..9 {
+            e.scroll_side(4);
+        }
+        assert_eq!(e.hscroll, 29 + 2 - 20);
+        // The view grew: no jump back, but no further either.
+        e.view_w = 40;
+        e.scroll_side(4);
+        assert_eq!(e.hscroll, 11);
+        e.scroll_side(-4);
+        assert_eq!(e.hscroll, 7);
     }
 
     #[test]

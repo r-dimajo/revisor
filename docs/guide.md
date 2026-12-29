@@ -199,8 +199,12 @@ to resize. `_` folds a group in place, with all its tabs, to one line (or a narr
 column); click it to open it again. `×` closes a view; the tab's menu (Add View) brings
 it back. Layouts are saved.
 
-To move fast through a long file or list, drag its scrollbar, or hold Shift or Alt
-while turning the wheel to scroll a page at a time.
+To move fast through a long file or list, drag its scrollbar, or hold Alt while turning
+the wheel to scroll a page at a time.
+
+Long lines and names cut with `…` scroll sideways, in the editor and in every list: two
+fingers on a trackpad, a wheel that tilts, or `Shift` and the wheel. In Terminal and
+Agents the program gets it.
 
 ## Keys
 
