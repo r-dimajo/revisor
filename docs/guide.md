@@ -215,7 +215,7 @@ The status bar shows only the modes, each view its own keys on its bottom border
 | File view | `Ctrl+PgUp`/`Ctrl+PgDn` previous/next tab · `Ctrl+W` close tab · `Ctrl+S` save · `Alt+V` reviewed & next · `Alt+N`/`Alt+P` next/previous change · `Alt+S`/`Alt+R`/`Alt+U` stage/revert/unstage · `Alt+C` fold · `Alt+X` patch |
 | Pull Requests | `Enter` open · `Space` reviewed · `a` reply · `x` resolve · `c` comment · `m` approve / request changes · `Esc` back · in a file `Alt+M` comments on the selected lines |
 | Search | type to search · `Alt+C` case · `Alt+W` word · `Alt+R` regex · `Tab` files to include |
-| Terminal, Agents | everything goes to the program except `Alt+1`–`9` and `Alt+arrows` · `Ctrl+click` opens a file:line · Terminal: `Alt+N` new shell, `Alt+W` close, `Alt+,`/`Alt+.` switch |
+| Terminal, Agents | everything goes to the program except `Alt+1`–`9` and `Alt+arrows` · drag selects and copies (a program that uses the mouse itself gets the drag: hold `Shift` for your own terminal's selection) · `Ctrl+click` opens a file:line · Terminal: `Alt+N` new shell, `Alt+W` close, `Alt+,`/`Alt+.` switch |
 
 ## Themes and config
 

@@ -636,6 +636,8 @@ pub struct App {
     /// A click given to the program of a terminal (it asked for the mouse):
     /// its view and the screen's origin, for the drag and the release.
     term_press: Option<(Pane, u16, u16)>,
+    /// Selecting text in a terminal; the origin of its screen.
+    term_select: Option<(Pane, u16, u16)>,
     /// Selecting in the commit message with the mouse.
     msg_drag: bool,
     /// Scrollbars on screen, and the one being dragged (with the offset set).
@@ -752,6 +754,7 @@ impl App {
             editor_back: Pane::Scm,
             editor_drag: false,
             term_press: None,
+            term_select: None,
             msg_drag: false,
             bars: vec![],
             bar_drag: None,
@@ -1018,6 +1021,10 @@ impl App {
                     match chunk {
                         Some(bytes) => t.feed(&bytes),
                         None => t.exited = true,
+                    }
+                    if let Some(text) = t.take_copied() {
+                        crate::copy_to_clipboard(&text);
+                        self.clipboard = text;
                     }
                 }
             }
@@ -3737,6 +3744,8 @@ impl App {
         match m.kind {
             MouseEventKind::Moved => {
                 self.hover = Some((x, y));
+                // No button is down: a release that never came.
+                self.term_select_end();
                 let h = self.hit_at(x, y);
                 if let Some(Hit::MenuItem(i)) = h {
                     if let Some(menu) = &mut self.menu {
@@ -3765,6 +3774,13 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) if self.out.dragging => self.output_mouse(y, true, false),
             MouseEventKind::Drag(MouseButton::Left) if self.tab_drag.is_some() => self.drag_tab(x, y),
             MouseEventKind::Drag(MouseButton::Left) if self.term_press.is_some() => self.term_mouse(x, y, false, true),
+            MouseEventKind::Drag(MouseButton::Left) if self.term_select.is_some() => {
+                if let Some((p, ox, oy)) = self.term_select
+                    && let Some(t) = self.sessions_mut(p).current_mut().and_then(|s| s.term.as_mut()).filter(|t| t.selecting())
+                {
+                    t.select_to(x as i32 - ox as i32, y as i32 - oy as i32);
+                }
+            }
             MouseEventKind::Drag(MouseButton::Left) if self.msg_drag => {
                 let mb = self.areas.msg_box;
                 if let Some(r) = self.repo_mut() {
@@ -3786,6 +3802,7 @@ impl App {
                     self.term_mouse(x, y, true, false);
                     self.term_press = None;
                 }
+                self.term_select_end();
                 if std::mem::take(&mut self.out.dragging) && self.out.sel.is_some_and(|(a, b)| a != b) {
                     self.copy_output(None);
                 }
@@ -3805,6 +3822,19 @@ impl App {
                 self.scroll_at(x, y, if m.kind == MouseEventKind::ScrollDown { step } else { -step });
             }
             _ => self.dirty = false,
+        }
+    }
+
+    /// The mouse was released: copy what was selected in a terminal.
+    fn term_select_end(&mut self) {
+        let Some((p, ..)) = self.term_select.take() else { return };
+        // Not always the current one: a key may have switched meanwhile.
+        let text = self.sessions_mut(p).list.iter_mut().filter_map(|s| s.term.as_mut()).filter(|t| t.selecting()).filter_map(|t| t.select_end()).last();
+        if let Some(text) = text {
+            crate::copy_to_clipboard(&text);
+            let n = text.lines().count();
+            self.toast(if n > 1 { format!("Copied {n} lines") } else { format!("Copied: {}", text.chars().take(40).collect::<String>()) }, false);
+            self.clipboard = text;
         }
     }
 
@@ -4129,6 +4159,9 @@ impl App {
                 } else if let Some(t) = self.sessions_mut(p).current_mut().and_then(|s| s.term.as_mut()) {
                     if t.mouse(0, x - ox, y - oy, false, false) {
                         self.term_press = Some((p, ox, oy));
+                    } else {
+                        t.select_start(x - ox, y - oy);
+                        self.term_select = Some((p, ox, oy));
                     }
                 }
             }

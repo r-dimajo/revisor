@@ -2921,6 +2921,9 @@ fn draw_vt(t: &crate::term::Terminal, buf: &mut Buffer, inner: Rect, th: &Theme,
             if cell.dim() {
                 st = st.add_modifier(Modifier::DIM);
             }
+            if t.is_selected(row, col) {
+                st = st.bg(th.sel_bg);
+            }
             let text = if cell.has_contents() { cell.contents() } else { " " };
             put(buf, inner.x + col, inner.y + row, if cell.is_wide() { 2 } else { 1 }, text, st);
         }
@@ -3338,7 +3341,7 @@ fn draw_help(app: &mut App, buf: &mut Buffer, area: Rect, th: &Theme) {
         ("Files", &[("w", "Whole workspace / active repository"), ("right-click", "New, cut/copy/paste, rename, delete, copy path"), ("Enter / Space", "Open the file (Enter focuses it) or a folder"), ("h / l", "Close / open folder"), (".  -", "Reveal the open file / close all folders"), ("/", "Search")]),
         ("Search", &[("type", "Search as you type in every repository"), ("Alt+C / W / R / A", "Match case / whole word / regex / all repos"), ("Tab", "Files to include (*.rs, src/**, !*.md)"), ("↓ Enter, n N", "Results, open / next, previous match"), ("v  -", "Tree or list / collapse or expand all")]),
         ("Editor tabs", &[("Ctrl+PgUp/PgDn, Alt+, Alt+.", "Previous / next file"), ("Ctrl+W, click ×", "Close the file"), ("italic tab", "Preview: the next file opened replaces it; edit it or double-click to keep it")]),
-        ("Terminal · Agents", &[("keys go to the program", "Alt+1-9 and Alt+arrows leave it"), ("Alt+N  Alt+W", "Terminal: new shell / close it"), ("Alt+,  Alt+.", "Terminal: previous / next shell"), ("Ctrl+click", "Open a file:line or URL from the output"), ("Alt+A in the Editor", "Comment the selected lines for the agent"), ("right-click Agents", "Restart / change the agent, connect it to revisor (MCP)"), ("✦ Generate on the commit box", "The agent writes the commit message (right-click: its rules)"), ("Shift+PgUp/PgDn, wheel", "Scroll back")]),
+        ("Terminal · Agents", &[("keys go to the program", "Alt+1-9 and Alt+arrows leave it"), ("Alt+N  Alt+W", "Terminal: new shell / close it"), ("Alt+,  Alt+.", "Terminal: previous / next shell"), ("drag", "Select text and copy it"), ("Ctrl+click", "Open a file:line or URL from the output"), ("Alt+A in the Editor", "Comment the selected lines for the agent"), ("right-click Agents", "Restart / change the agent, connect it to revisor (MCP)"), ("✦ Generate on the commit box", "The agent writes the commit message (right-click: its rules)"), ("Shift+PgUp/PgDn, wheel", "Scroll back")]),
         ("Pane (Ctrl+p)", &[("a  x", "Add a view / close the focused one"), ("HJKL", "Move the focused view to that side"), ("s  z", "Side bar / zoom"), ("hjkl", "Move focus")]),
         ("Resize (Ctrl+n)", &[("hjkl / arrows, + -", "Move borders, grow / shrink pane"), ("c  < >  0", "Graph column: pick, narrow / widen, reset")]),
         ("Mouse", &[("click / right-click", "Select / context menu"), ("drag borders", "Resize panes"), ("drag a tab", "Move a view: onto tabs, a side, or a screen edge"), ("_ on a border", "Fold the group in place (click it to open)"), ("drag │ in graph header", "Resize columns (2×click reset, right-click hide)"), ("wheel", "Scroll (Shift/Alt+wheel: a page)"), ("drag a scrollbar", "Scroll fast to any point")]),

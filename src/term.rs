@@ -10,13 +10,56 @@ use std::path::Path;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+/// Text a program asked to copy (OSC 52), until the app takes it.
+#[derive(Default)]
+pub struct Clip(Option<String>);
+
+impl vt100::Callbacks for Clip {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        // Not the X11 primary selection ("p"). Reading the clipboard is never answered.
+        if (ty.is_empty() || ty.contains(&b'c') || ty.contains(&b's')) && !data.is_empty() {
+            self.0 = unbase64(data).map(|b| String::from_utf8_lossy(&b).into_owned());
+        }
+    }
+}
+
+fn unbase64(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in data.iter().take_while(|c| **c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// A place in the text of a terminal: line (0: the oldest of the history), column.
+type Spot = (usize, u16);
+
 pub struct Terminal {
-    pub parser: vt100::Parser,
+    pub parser: vt100::Parser<Clip>,
     pty: pty::Pty,
     pub exited: bool,
     size: (u16, u16),
     /// Lines scrolled back into the history (0: following the output).
     pub scrolled: usize,
+    /// Text selected with the mouse: where the drag started, and where it is.
+    sel: Option<(Spot, Spot)>,
+    /// Output that arrived during the drag: shown after it, so that the text
+    /// being selected stays where it is.
+    held: Option<Vec<u8>>,
 }
 
 /// Output of the shell, or None when it exited.
@@ -62,10 +105,14 @@ impl Terminal {
                 }
             }
         });
-        Ok(Terminal { parser: vt100::Parser::new(nz(rows), nz(cols), 2000), pty, exited: false, size: (rows, cols), scrolled: 0 })
+        Ok(Terminal { parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 2000, Clip::default()), pty, exited: false, size: (rows, cols), scrolled: 0, sel: None, held: None })
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        if let Some(h) = &mut self.held {
+            return h.extend_from_slice(bytes);
+        }
+        self.sel = None;
         self.parser.process(bytes);
         if self.scrolled > 0 {
             // Keep the same lines on screen while new output arrives.
@@ -79,6 +126,7 @@ impl Terminal {
             return;
         }
         self.size = (rows, cols);
+        self.sel = None;
         self.parser.screen_mut().set_size(nz(rows), nz(cols));
         self.pty.resize(rows, cols);
     }
@@ -87,6 +135,7 @@ impl Terminal {
         if self.exited {
             return;
         }
+        self.sel = None;
         if self.scrolled > 0 {
             self.scroll(-(self.scrolled as isize));
         }
@@ -98,6 +147,87 @@ impl Terminal {
         let want = (self.scrolled as isize + d).max(0) as usize;
         self.parser.screen_mut().set_scrollback(want);
         self.scrolled = self.parser.screen().scrollback();
+    }
+
+    /// Text a program asked to copy since the last call.
+    pub fn take_copied(&mut self) -> Option<String> {
+        self.parser.callbacks_mut().0.take()
+    }
+
+    /// Start selecting at `col`, `row` of the screen; output waits until `select_end`.
+    pub fn select_start(&mut self, col: u16, row: u16) {
+        let at = (self.line_at(row), col);
+        self.sel = Some((at, at));
+        self.held.get_or_insert_default();
+    }
+
+    /// Drag the selection to `col`, `row`; above or below the screen scrolls.
+    pub fn select_to(&mut self, col: i32, row: i32) {
+        let (rows, cols) = (self.size.0 as i32, self.size.1 as i32);
+        if row < 0 {
+            self.scroll(1);
+        } else if row >= rows {
+            self.scroll(-1);
+        }
+        let at = (self.line_at(row.clamp(0, rows - 1) as u16), col.clamp(0, cols - 1) as u16);
+        if let Some(s) = &mut self.sel {
+            s.1 = at;
+        }
+    }
+
+    pub fn selecting(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// The drag is over: the selected text (None after a plain click).
+    pub fn select_end(&mut self) -> Option<String> {
+        let text = self.selected_text();
+        if let Some(h) = self.held.take().filter(|h| !h.is_empty()) {
+            self.feed(&h);
+        }
+        text
+    }
+
+    /// The cell at `row`, `col` of the screen is selected.
+    pub fn is_selected(&self, row: u16, col: u16) -> bool {
+        let at = (self.line_at(row), col);
+        self.selected().is_some_and(|(a, b)| a <= at && at <= b)
+    }
+
+    fn line_at(&self, row: u16) -> usize {
+        self.parser.screen().scrollback_len() - self.scrolled + row as usize
+    }
+
+    /// First and last cell selected.
+    fn selected(&self) -> Option<(Spot, Spot)> {
+        self.sel.filter(|(a, b)| a != b).map(|(a, b)| (a.min(b), a.max(b)))
+    }
+
+    fn selected_text(&mut self) -> Option<String> {
+        let (a, b) = self.selected()?;
+        let (cols, back) = (self.size.1, self.scrolled);
+        let scr = self.parser.screen_mut();
+        let len = scr.scrollback_len();
+        let mut out = String::new();
+        for line in a.0..=b.0 {
+            // Bring the line on screen: history lines at the top.
+            scr.set_scrollback(len.saturating_sub(line));
+            let row = line.saturating_sub(len) as u16;
+            let from = if line == a.0 { a.1 } else { 0 };
+            let to = if line == b.0 { b.1 + 1 } else { cols };
+            let text = scr.rows(from, to - from).nth(row as usize).unwrap_or_default();
+            if line < b.0 && scr.row_wrapped(row) {
+                // One long line of the program.
+                out.push_str(&text);
+            } else {
+                out.push_str(text.trim_end());
+                if line < b.0 {
+                    out.push('\n');
+                }
+            }
+        }
+        scr.set_scrollback(back);
+        Some(out).filter(|t| !t.is_empty())
     }
 
     /// A mouse event for a program that asked for the mouse (Claude Code does);
@@ -621,6 +751,35 @@ mod tests {
             }
         }
         panic!("no output: {:?}", t.parser.screen().contents());
+    }
+
+    #[test]
+    fn select_and_copy() {
+        let mut t = Terminal::spawn(&std::env::temp_dir(), 3, 10, None, |_| {}).unwrap();
+        // Six lines on a screen of three; "0123456789abc" wraps at 10 columns.
+        t.feed(b"one\r\ntwo  \r\n0123456789abc\r\nfour\r\nfive");
+        // A click selects nothing.
+        t.select_start(0, 0);
+        assert_eq!(t.select_end(), None);
+        // Backwards, and output waits meanwhile.
+        t.select_start(2, 2);
+        t.feed(b"\r\nsix");
+        t.select_to(1, 1);
+        assert!(t.is_selected(1, 1) && t.is_selected(1, 9) && t.is_selected(2, 2));
+        assert!(!t.is_selected(1, 0) && !t.is_selected(2, 3));
+        assert_eq!(t.select_end().as_deref(), Some("our\nfiv"));
+        assert!(t.parser.screen().contents().contains("six") && !t.is_selected(1, 1));
+        // Dragging above the screen reaches the history; wrapped lines stay one.
+        t.select_start(9, 1);
+        for _ in 0..9 {
+            t.select_to(0, -1);
+        }
+        assert_eq!(t.select_end().as_deref(), Some("one\ntwo\n0123456789abc\nfour\nfive"));
+        // Asked by the program itself.
+        t.feed(b"\x1b]52;c;Y2lhbyE=\x07");
+        assert_eq!(t.take_copied().as_deref(), Some("ciao!"));
+        t.feed(b"\x1b]52;p;Y2lhbyE=\x07\x1b]52;c;?\x07");
+        assert_eq!(t.take_copied(), None);
     }
 
     /// The real binary in a real pseudo terminal (ConPTY on Windows):
